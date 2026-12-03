@@ -1,0 +1,173 @@
+# =============================================================================
+# spatialinfercnv_9p21_mtap_batch  --  default configuration
+# =============================================================================
+# All parameters are configurable; nothing here is dataset-specific except the
+# biological defaults for the chr9p21 / MTAP / CDKN2A / CDKN2B locus.
+# Paths may be absolute or relative to the working directory / config file.
+# -----------------------------------------------------------------------------
+
+seed: 20260101
+
+# ----------------------------------------------------------------------------- genes
+# Provide ONE of the following:
+#   gene_order_path : 4-column TSV "gene<TAB>chr<TAB>start<TAB>end" (no header),
+#                     chromosomes named chr1..chr22 (chrX/Y tolerated, dropped).
+#   gtf_path        : a GENCODE / Ensembl GTF; parsed once and cached under tmp-dir.
+gene_order_path: null
+gtf_path: null
+gtf_cache_name: gene_order_autosomes.cache.tsv
+
+# Genes whose per-metacell counts / CP10K are exported to metacell_metadata.csv.
+# The target core genes and decontamination markers are always appended.
+metadata_genes:
+  - MTAP
+  - CDKN2A
+  - CDKN2B
+  - EPCAM
+  - CLDN18
+  - MKI67
+  - ERBB2
+  - MUC5AC
+
+# ----------------------------------------------------------------------------- obs
+# Column names inside adata.obs. Set to null to use the fallbacks described.
+obs:
+  celltype_col: null      # obs cell-type column; null -> require --celltype-csv
+  subtype_col: null       # optional fine subtype (e.g. "Invasive Epi"); for diff fraction
+  roi_col: null           # obs ROI / FOV column; null -> whole section is one ROI
+  spot_class_col: null    # optional (e.g. RCTD spot_class); frac_singlet uses it
+  cell_id_col: null       # optional alt cell-id column for matching external CSVs
+  total_counts_col: null  # optional precomputed per-cell total counts
+  x_col: null             # optional obs X coordinate (else obsm)
+  y_col: null             # optional obs Y coordinate (else obsm)
+
+# Spatial layout.
+spatial:
+  coords_key: spatial     # obsm key holding (x, y)
+  spatial_unit: metacell  # metacell | spot  (may be overridden per sample)
+
+# ----------------------------------------------------------------------------- cell types
+celltype:
+  # Raw -> major labels. Applied after the identity mapping (raw label kept if absent).
+  type_map: {}
+  # Major types treated as CNV observations (tumour epithelium).
+  observation_types:
+    - "Epithelial cells"
+  # Major type -> diploid reference group name. Types not listed are discarded.
+  ref_group_map:
+    "T cells": "Ref_T_cells"
+    "B cells": "Ref_B_cells"
+    "Myeloid cells": "Ref_Myeloid"
+    "Endothelial cells": "Ref_Endothelial"
+    "Fibroblasts": "Ref_Fibroblasts"
+    "Pericytes": "Ref_Pericytes"
+    "SMC": "Ref_Pericytes"
+  # Canonical ordering of reference groups (also used for downsample strata).
+  ref_order:
+    - "Ref_T_cells"
+    - "Ref_B_cells"
+    - "Ref_Myeloid"
+    - "Ref_Endothelial"
+    - "Ref_Fibroblasts"
+    - "Ref_Pericytes"
+  # Observation group name template; {roi} is substituted.
+  observation_group_template: "Epi_{roi}"
+  # Optional subtype -> {invasive|prolif|diff|basal} category. When empty, a
+  # case-insensitive substring rule is used (invasive / prolifer / differ / basal).
+  subtype_category: {}
+
+# ----------------------------------------------------------------------------- reference QC
+decontam:
+  # Epithelial contamination markers; reference cells with count > max_counts drop.
+  # Set to an empty list to disable the filter.
+  markers: ["EPCAM", "CLDN18"]
+  max_counts: 1
+
+# ----------------------------------------------------------------------------- metacells
+metacell:
+  epi_target: 35          # cells per observation metacell
+  ref_target: 45          # cells per reference metacell
+  min_mc_cells: 10        # drop metacells with fewer member cells
+  min_mc_counts: 2000     # drop metacells below this total (autosomal) count
+  min_tc: 100             # per-cell total-count filter before aggregation
+  min_epi_mc_per_roi: 5   # drop an ROI from observations if fewer valid metacells
+  ref_max_per_type: 400   # if a ref group exceeds this, stratified downsample ...
+  ref_downsample_to: 350  # ... to this many metacells
+
+# ----------------------------------------------------------------------------- inferCNV
+infercnv:
+  cutoff: 0.1
+  window_length: null         # explicit override; null -> choose by platform below
+  window_length_xenium: 25
+  window_length_visium: 101
+  sd_amplifier: 1.5
+  hmm_type: i6
+  num_threads: 8
+  resume_mode: true
+  leiden_resolution: auto
+  analysis_mode: subclusters
+  tumor_subcluster_partition_method: leiden
+  bayes_max_p_normal: 0
+
+# ----------------------------------------------------------------------------- target locus
+target:
+  chr: chr9
+  start: 21000000
+  end: 22500000
+  core_genes: ["MTAP", "CDKN2A", "CDKN2B"]
+  # Genes annotated as landmarks on the genome-wide heatmap (any present genes).
+  landmark_genes:
+    ["MTAP", "CDKN2A", "CDKN2B", "FGFR2", "MYC", "ERBB2",
+     "PTEN", "KRAS", "CCND1", "EGFR", "GATA6"]
+
+# ----------------------------------------------------------------------------- dual-evidence thresholds
+classification:
+  cnv_thr: 0.93                 # chr9p21 CNV at/below this is a loss call
+  z_ref_thr: -1.5               # z-score vs diploid references must be <= this
+  hmm_thr: 0.30                 # HMM 9p21 loss fraction required
+  delta_9p_9q_thr: -0.05        # 9p21 minus 9q CNV (focal evidence)
+  mtap_ratio_thr: 0.35          # MTAP CP10K relative to reference
+  cdk_ratio_thr: 0.35           # CDKN2A/CDKN2B CP10K relative to epithelial median
+  cdkn2a_cp10k_thr: 0.15        # absolute CDKN2A CP10K ceiling (CDKN2A-only layer)
+  cdkn2a_hmm_thr: 0.50          # stronger HMM loss fraction for CDKN2A-only layer
+  diff_epi_normal_thr: 0.45     # differentiated fraction marking normal epithelium
+  diff_epi_silent_thr: 0.50     # max differentiated fraction for focal-silent layer
+  diff_epi_cdkn2a_thr: 0.30     # max differentiated fraction for CDKN2A-only layer
+  layer_order:
+    - "Strict_9p21_MTAP_CoDel"
+    - "Strict_9p21_CDKN2A_Loss_MTAP_Retained"
+    - "Chr9p_Hemizygous_Loss"
+    - "Focal_MTAP_Silent_NoCNV"
+    - "Diploid_Normal_Epi"
+    - "9p21_Intact_Malignant"
+
+# ----------------------------------------------------------------------------- clone clustering
+clustering:
+  min_cells_per_core: 25    # skip subcloning below this many metacells per ROI
+  min_cluster_size: 10
+  K_candidates: [2, 3, 4]
+  silhouette_min: 0.15
+  spatial_knn: 6
+  score_sil_weight: 0.6
+  score_purity_weight: 0.4
+
+# ----------------------------------------------------------------------------- sensitivity grid
+sensitivity:
+  cnv_grid: [0.88, 0.90, 0.92, 0.93, 0.95]
+  mtap_grid: [0.25, 0.35, 0.45]
+  hmm_grid: [0.20, 0.30, 0.50]
+
+# ----------------------------------------------------------------------------- TME spatial rings
+tme:
+  enabled: true
+  ring_radii: [30, 80, 150]     # micrometre bands around nearest epithelial clone
+  min_cells_per_group: 3
+  group_definitions: {}         # optional override of default TME cell groups
+
+# ----------------------------------------------------------------------------- plotting
+plot:
+  vmin: 0.85
+  vmax: 1.15
+  max_plot_cells_heatmap: 2000
+  dpi: 300
+  scatter_y_metric: "MTAP_ratio_vs_core_ref"   # fallback chain handled in code

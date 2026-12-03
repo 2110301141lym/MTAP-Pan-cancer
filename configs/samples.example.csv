@@ -1,0 +1,3 @@
+sample_id,h5ad_path,celltype_csv,fov_polygon_csv,platform,spatial_unit,counts_layer
+sampleA,/path/to/sampleA.h5ad,/path/to/sampleA_celltypes.csv,,xenium,metacell,
+sampleB,/path/to/sampleB.h5ad,,/path/to/sampleB_fov_polygons.csv,visium,spot,counts

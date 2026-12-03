@@ -1,0 +1,25 @@
+name: spatialinfercnv-9p21
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12
+  - numpy>=1.26
+  - pandas>=2.1
+  - scipy>=1.11
+  - scikit-learn>=1.4
+  - matplotlib>=3.8
+  - h5py>=3.10
+  - pyyaml>=6.0
+  - statsmodels>=0.14
+  - threadpoolctl>=3.2
+  - pip
+  - pip:
+      - anndata>=0.10
+  - r-base=4.4
+  - r-matrix
+  - r-data.table
+  - r-ape
+  - bioconductor-phylogram
+# SpatialInferCNV and inferCNV themselves are installed from their source
+# repositories after environment creation. See README.md "Installation".

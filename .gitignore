@@ -1,0 +1,35 @@
+# Run outputs and intermediates
+results/
+tmp/
+*.h5ad
+*.h5
+*.rds
+*.infercnv_obj
+*.mtx
+*.mtx.gz
+*.txt.gz
+*.csv.gz
+*.tsv.gz
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+renv/library/
+
+# Matplotlib cache
+.mplconfig/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,123 +1,129 @@
-# spatialinfercnv_9p21_mtap_batch
+# MTAP-Pan-Cancer: Spatial 9p21/MTAP Copy-Number Inference and Clonal Classification Pipeline
 
-A reproducible, configurable batch pipeline for **spatial single-cell CNV inference**
-with a **9p21 / MTAP / CDKN2A / CDKN2B dual-evidence readout**. It wraps
-SpatialInferCNV / inferCNV and adds metacell or spot aggregation, clone calling,
-six-layer 9p21 classification, validation, and publication-ready figures for both
-**Xenium** and **Visium** data.
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-2B5B84?style=flat-square)](https://www.python.org/)
+[![R >= 4.4](https://img.shields.io/badge/R-%E2%89%A54.4-276DC3?style=flat-square)](https://www.r-project.org/)
+[![Platforms](https://img.shields.io/badge/Platforms-Xenium%20%7C%20Visium-334155?style=flat-square)](#overview)
+[![License: MIT](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](LICENSE)
 
-一个可配置、可复现的空间单细胞 CNV 批处理流程：封装 SpatialInferCNV / inferCNV，
-支持 Xenium 与 Visium、metacell 与 spot 两种空间单元，完成 9p21 / MTAP / CDKN2A /
-CDKN2B 的双证据分层判读、三类验证与出版级绘图。
+A reproducible, configuration-driven batch pipeline for spatially resolved somatic copy-number variation (CNV) inference and dual-evidence clonal classification of **chr9p21** (*MTAP*, *CDKN2A*, and *CDKN2B*) deletions across single-cell (10x Genomics Xenium) and spot-based (10x Genomics Visium) spatial transcriptomics cohorts.
 
 ---
 
-## Contents / 目录
+## Contents
 
-- [Method overview](#method-overview--方法概览)
-- [Installation](#installation--安装)
-- [Inputs](#inputs--输入)
-- [Running the batch](#running-the-batch--批量运行)
-- [Outputs](#outputs--输出)
-- [Methodology](#methodology--方法学)
-- [Configuration](#configuration--配置)
-- [Reproducibility notes](#reproducibility-notes--可复现性说明)
-- [Citations](#citations--引用)
-- [Disclaimer](#disclaimer--免责声明)
+- [Overview](#overview)
+- [Analytical Workflow](#analytical-workflow)
+- [Installation](#installation)
+- [Input Specification](#input-specification)
+- [Usage](#usage)
+- [Dual-Evidence Clonal Classification](#dual-evidence-clonal-classification)
+- [Output Structure](#output-structure)
+- [Configuration](#configuration)
+- [Reproducibility](#reproducibility)
+- [Citation](#citation)
 - [License](#license)
 
 ---
 
-## Method overview / 方法概览
+## Overview
 
-```
- samples.csv + config.yaml
-          |
-          v
- +----------------------------+   Stage 1  scripts/01_prepare_inputs.py
- | h5ad -> counts/genes/       |   - resolve obs columns / cell-type CSV
- | barcodes + ROI + celltypes  |   - spatial metacells (KMeans on x,y) or spots
- | + reference groups          |   - decontaminate references (EPCAM/CLDN18)
- +-------------+--------------+   - write inferCNV input bundle
-               |
-               v
- +----------------------------+   Stage 2  scripts/02_run_spatialinfercnv.R
- | inferCNV + SpatialInferCNV  |   - HMM i6, Leiden subclusters, denoise
- | (HMM i6, denoise)           |   - extract pre/denoised/HMM matrices
- +-------------+--------------+   - 39 autosomal-arm CNV + target-chr genes
-               |
-               v
- +----------------------------+   Stage 3  scripts/03_call_9p21_mtap_clones.py
- | ROI-wise clone calling      |   - Ward.D2 on 39 arms + purity-matched K
- | + 6-layer dual evidence     |   - pseudobulk CP10k ratios vs diploid refs
- | + 3 validation pillars      |   - CNV + RNA evidence -> 6 layers
- +-------------+--------------+   - sensitivity / cis / TME / pathway checks
-               |
-               v
- +----------------------------+   Stage 4  scripts/04_plot_cnv_summary.py
- | per-sample + cohort figures |   - dual-evidence scatter
- +----------------------------+   - genome-wide siCNV heatmap (if matrices exist)
-                                  - cohort layer composition and CNV trends
-```
+Accurate identification of focal **chr9p21** (*MTAP*/*CDKN2A*/*CDKN2B*) copy-number loss in spatial transcriptomics is confounded by two orthogonal limitations: CNV smoothing and denoising can attenuate focal deletions, whereas gene-expression reduction alone cannot reliably distinguish homozygous co-deletion from hemizygous loss, sequencing-depth dropout, or normal epithelial differentiation.
 
-Every stage is an independent CLI, and `run_batch.py` orchestrates them from a
-sample sheet with per-sample timing, status, and resume support.
+This pipeline addresses both limitations through a four-stage batch framework combining **SpatialInferCNV / inferCNV** with **depth- and differentiation-adjusted cis-expression analysis**:
+
+| Component | Implementation |
+| :--- | :--- |
+| **Multi-platform spatial units** | Supports lineage- and ROI-restricted spatial metacell aggregation for single-cell platforms (Xenium; `window_length = 25`) and direct spot-level analysis for Visium (`window_length = 101`). |
+| **Purified diploid references** | Screens non-epithelial reference lineages for epithelial contamination (`EPCAM`, `CLDN18`) and applies ROI-stratified, depth-prioritized downsampling. |
+| **Dual-evidence clonal calling** | Integrates pre-denoise chr9p21 CNV, reference-standardized z-scores, HMM-i6 loss fractions, intra-arm `chr9p21 − chr9q` differences, pseudobulk CP10k ratios, and OLS expression residual z-scores across six mutually exclusive layers. |
+| **Three-pillar validation** | Automatically executes a 45-combination threshold sensitivity grid, threshold-free continuous separation tests (Mann-Whitney U, Cliff's δ, Spearman), cis chr9p vs. chr9q BH-FDR tests, and single-cell concentric microenvironment ring profiling. |
+| **Cohort batch orchestration** | `run_batch.py` manages per-sample execution, checkpoint resumption (`--resume`), dry-run inspection (`--dry-run`), isolated scratch storage, and cohort-level table and figure aggregation. |
 
 ---
 
-## Installation / 安装
+## Analytical Workflow
 
-### 1. Conda environment
+```mermaid
+flowchart TD
+    IN["Sample Manifest (samples.csv) + Configuration (config.yaml)<br/>AnnData (.h5ad) with optional cell-type and ROI polygon tables"] --> S1
+
+    subgraph S1["Stage 1: Input Preparation and Reference Purification (Python)"]
+        A1["GRCh38 Autosomal Gene Alignment (chr1–chr22)"] --> A2["ROI Assignment (FOV Polygons, obs Column, or Whole Slide)"]
+        A2 --> A3["Spatial Metacells (K-means) or Direct Spot Mode<br/>Reference Decontamination and Stratified Downsampling"]
+    end
+
+    S1 --> S2
+
+    subgraph S2["Stage 2: Copy-Number Inference and Extraction (R)"]
+        B1["SpatialInferCNV / inferCNV<br/>Leiden Subclusters, Denoising, and HMM-i6"] --> B2["Pre-Denoise, Denoised, and HMM-i6 Matrices<br/>39 Autosomal Arms, chr9p21 Locus, and Subtrees"]
+    end
+
+    S2 --> S3
+
+    subgraph S3["Stage 3: Clonal Decomposition, Classification, and Validation (Python)"]
+        C1["Intra-ROI Ward.D2 Clustering (39 Arms)<br/>Optimal K = 0.6 × Silhouette + 0.4 × Spatial 6-NN Purity"] --> C2["Pseudobulk CP10k Ratios and OLS Residual z-Scores<br/>Six-Layer Dual-Evidence Classification"]
+        C2 --> C3["Three-Pillar Validation<br/>45-Grid Sensitivity, Continuous Tests, Cis 9p vs. 9q, and TME Rings"]
+    end
+
+    S3 --> S4
+
+    subgraph S4["Stage 4: Visualization and Cohort Aggregation (Python)"]
+        D1["Dual-Evidence Quadrant Scatter"]
+        D2["Genome-Wide Denoised CNV Heatmap"]
+        D3["Merged Cohort Tables and Summary Figures"]
+    end
+
+    style IN fill:#F8FAFC,stroke:#475569,color:#0F172A
+    style S1 fill:#F8FAFC,stroke:#334155,color:#0F172A
+    style S2 fill:#F1F5F9,stroke:#1E3A8A,color:#0F172A
+    style S3 fill:#FEF2F2,stroke:#991B1B,color:#0F172A
+    style S4 fill:#F8FAFC,stroke:#334155,color:#0F172A
+```
+
+---
+
+## Installation
+
+### 1. Conda Environment
 
 ```bash
 conda env create -f environment.yml
 conda activate spatialinfercnv-9p21
 ```
 
-### 2. inferCNV / SpatialInferCNV (R)
+### 2. R Dependencies (`infercnv` and `SpatialInferCNV`)
 
-The two R analysis packages are not bundled here. Install them into the same R
-environment used by `Rscript`:
+Core R utilities (`Matrix`, `data.table`, `ape`, `phylogram`) are specified in [`environment.yml`](environment.yml). Install `infercnv` and `SpatialInferCNV` into the same R (≥ 4.4) environment:
 
 ```r
 install.packages("BiocManager")
 BiocManager::install("infercnv")
-# Install SpatialInferCNV from its distributed source package/bundle, then:
+
+# Install SpatialInferCNV from its source distribution, then verify:
 library(SpatialInferCNV)
 library(infercnv)
 ```
 
-Stage 2 also uses `Matrix`, `data.table`, `ape`, and `phylogram` (included in
-`environment.yml`).
-
-### 3. Python packages
-
-The Python stages need `numpy`, `pandas`, `scipy`, `scikit-learn`, `matplotlib`,
-`h5py`, `pyyaml`, `statsmodels`, `anndata`. They are installed by
-`environment.yml`; no other Python package is required.
-
-### 4. Temporary directory
-
-All stages write scratch files only into the `--tmp-dir` you provide. The pipeline
-**refuses** `/tmp` and `/tmp/*` and exports `TMPDIR/TMP/TEMP` (plus
-`MPLCONFIGDIR` for plotting) inside that directory. Use a project-local scratch
-path, for example `./tmp`.
+> [!IMPORTANT]
+> **Scratch Directory Isolation**: All stages require a project-local `--tmp-dir` (for example, `./tmp`). To protect shared system partitions, the pipeline explicitly rejects `/tmp` and `/tmp/*` and routes `TMPDIR`, `TEMP`, `TMP`, and `MPLCONFIGDIR` into `--tmp-dir`.
 
 ---
 
-## Inputs / 输入
+## Input Specification
 
-### Sample sheet: `configs/samples.example.csv`
+### Sample Manifest (`samples.csv`)
 
-| column | required | meaning |
-|---|---|---|
-| `sample_id` | yes | unique run name; used as the output subdirectory |
-| `h5ad_path` | yes | AnnData `.h5ad` with counts (and coordinates) |
-| `celltype_csv` | no | CSV with per-cell type; if empty, read from `obs` |
-| `fov_polygon_csv` | no | ROI polygon CSV; if empty, use `obs` ROI column or one whole-section ROI |
-| `platform` | yes | `xenium` or `visium` |
-| `spatial_unit` | yes | `metacell` or `spot` |
-| `counts_layer` | no | layer holding counts; empty means `adata.X` |
+A single manifest supports mixed Xenium and Visium cohorts (template: [`configs/samples.example.csv`](configs/samples.example.csv)):
+
+| Column | Required | Description |
+| :--- | :---: | :--- |
+| `sample_id` | Yes | Unique sample identifier used as the output subdirectory name |
+| `h5ad_path` | Yes | Path to raw counts AnnData (`.h5ad`) containing spatial coordinates |
+| `celltype_csv` | No | External cell-type table (e.g., RCTD); if empty, cell types are read from `adata.obs` |
+| `fov_polygon_csv` | No | ROI/TMA polygon vertices CSV; if empty, uses `obs.roi_col` or treats the slide as a single ROI |
+| `platform` | Yes | `xenium` (default `window_length = 25`) or `visium` (default `window_length = 101`) |
+| `spatial_unit` | Yes | `metacell` (spatial K-means aggregation) or `spot` (direct spot-level inference) |
+| `counts_layer` | No | AnnData layer storing raw integer counts; empty defaults to `adata.X` |
 
 ```csv
 sample_id,h5ad_path,celltype_csv,fov_polygon_csv,platform,spatial_unit,counts_layer
@@ -125,37 +131,19 @@ sampleA,data/sampleA.h5ad,data/sampleA_celltypes.csv,data/sampleA_fov.csv,xenium
 sampleB,data/sampleB.h5ad,,,visium,spot,
 ```
 
-### `h5ad` requirements
+### Gene Coordinate Reference
 
-- `obs` contains a cell-type column (or pass `celltype_csv`).
-- Spatial coordinates are read from `obsm` (default `spatial`) or `obs` columns
-  (`obs.x_col` / `obs.y_col` in the config).
-- Counts may be a `scipy.sparse` matrix in `X` or in `counts_layer`.
-- Optional columns: ROI id (`obs.roi_col`) and spot class (`obs.spot_class_col`).
+Specify **one** coordinate source in [`configs/default_config.yaml`](configs/default_config.yaml):
+- `gene_order_path`: Four-column headerless TSV (`gene  chr  start  end`).
+- `gtf_path`: GENCODE or Ensembl GTF file (parsed once and cached under `--tmp-dir`).
 
-### Gene order
-
-Provide either:
-
-- `gene_order_path`: a 4-column TSV `gene  chr  start  end` (no header), or
-- `gtf_path`: a GTF; genes are parsed once and cached under `--tmp-dir`.
-
-Only autosomes (chr1-22) are used. The pipeline never assumes a fixed gene count;
-all gene lists and sizes are derived at runtime.
-
-### Cell-type handling
-
-`celltype.type_map` maps raw labels to canonical types. Observation types
-(default `Epithelial cells`) become tumor candidates; the remaining types are
-mapped to diploid reference lineages through `celltype.ref_group_map`. The
-reference set is screened for epithelial contamination using marker counts
-(`decontam.markers`, default `EPCAM`, `CLDN18`).
+Only GRCh38 autosomes (`chr1`–`chr22`) are retained; sex chromosomes (`chrX`, `chrY`) and mitochondrial genes (`chrM`) are excluded automatically.
 
 ---
 
-## Running the batch / 批量运行
+## Usage
 
-### Full run
+### Batch Execution
 
 ```bash
 python run_batch.py \
@@ -167,277 +155,167 @@ python run_batch.py \
   --threads 8
 ```
 
-### Useful options
+### Common Workflow Options
 
 ```bash
-# only some samples
+# Inspect commands without executing
 python run_batch.py --samples samples.csv --config configs/default_config.yaml \
-  --samples-subset sampleA,sampleC --tmp-dir ./tmp
+  --stages 1,2,3,4 --out-dir results --tmp-dir ./tmp --dry-run
 
-# skip completed stages
-python run_batch.py ... --stages 2,3,4 --resume
+# Resume from completed stage sentinels
+python run_batch.py --samples samples.csv --config configs/default_config.yaml \
+  --stages 1,2,3,4 --out-dir results --tmp-dir ./tmp --resume
 
-# inspect commands without executing
-python run_batch.py ... --stages 1,2,3,4 --dry-run
-
-# choose interpreters explicitly
-python run_batch.py ... --python-bin python --rscript-bin Rscript
+# Run downstream calling and plotting on selected samples
+python run_batch.py --samples samples.csv --config configs/default_config.yaml \
+  --samples-subset sampleA,sampleB --stages 3,4 --out-dir results --tmp-dir ./tmp
 ```
 
-`--stages` accepts any subset (for example `1`, `1,3,4`, `2,3`). Stage 3 and
-Stage 4 do not require re-running Stage 1/2 if their inputs already exist.
-
-### Single stages
+### Installation Verification (Synthetic Smoke Test)
 
 ```bash
+python tests/smoke_test.py
+```
+
+The smoke test synthesizes a two-sample cohort containing planted 9p21/*MTAP* co-deleted and intact clones, verifies Stages 1, 3, and 4 (scatter plots, genome-wide heatmaps, cohort aggregation, `--resume`, and `--dry-run`), and validates R syntax parsing for Stage 2.
+
+<details>
+<summary>Standalone Stage Commands</summary>
+
+```bash
+# Stage 1: Input preparation and spatial metacell/spot construction
 python scripts/01_prepare_inputs.py \
   --sample-id sampleA --h5ad data/sampleA.h5ad \
   --config configs/default_config.yaml \
   --out-dir results/sampleA/inputs --tmp-dir ./tmp \
   --platform xenium --spatial-unit metacell
 
-TMPDIR=./tmp TEMP=./tmp TMP=./tmp \
-Rscript --vanilla scripts/02_run_spatialinfercnv.R \
+# Stage 2: SpatialInferCNV inference (export TMPDIR prior to launching Rscript)
+TMPDIR=./tmp TEMP=./tmp TMP=./tmp Rscript --vanilla scripts/02_run_spatialinfercnv.R \
   --input-dir results/sampleA/inputs --out-dir results/sampleA/infercnv \
   --tmp-dir ./tmp --window-length 25 --cutoff 0.1 --sd-amplifier 1.5 \
   --threads 8 --target-chr chr9 --target-start 21000000 --target-end 22500000 \
   --core-genes MTAP,CDKN2A,CDKN2B
 
+# Stage 3: Clonal decomposition, six-layer classification, and three-pillar validation
 python scripts/03_call_9p21_mtap_clones.py \
   --sample-id sampleA --sample-dir results/sampleA \
-  --config configs/default_config.yaml --tmp-dir ./tmp
+  --config configs/default_config.yaml --tmp-dir ./tmp --h5ad data/sampleA.h5ad
 
+# Stage 4: Sample-level and cohort-level figures
 python scripts/04_plot_cnv_summary.py \
   --sample-id sampleA --sample-dir results/sampleA --tmp-dir ./tmp
-```
 
-Cohort-level plotting (after several samples finish):
-
-```bash
 python scripts/04_plot_cnv_summary.py \
   --cohort-mode --cohort-dir results --tmp-dir ./tmp
 ```
 
-### Smoke test
-
-`tests/smoke_test.py` builds two tiny synthetic samples with a planted 9p21/MTAP
-loss clone, an intact clone, and diploid references. It runs Stage 1, simulates
-Stage 2 outputs, then exercises Stage 3, Stage 4, `--resume`, `--dry-run`, cohort
-aggregation, and an R parse check. All scratch output goes to
-`tmp/smoke_batch_test/`.
-
-```bash
-python tests/smoke_test.py            # uses the current interpreter
-python tests/smoke_test.py --python-bin python --rscript-bin Rscript
-```
+</details>
 
 ---
 
-## Outputs / 输出
+## Dual-Evidence Clonal Classification
 
-```
+Within each ROI containing at least 25 epithelial units, standardized 39-arm pre-denoise CNV profiles are partitioned via Ward.D2 hierarchical clustering across $K \in \{2, 3, 4\}$ (minimum 10 units per clone), selecting $K$ to maximize $0.6 \times \text{Silhouette} + 0.4 \times \text{Spatial 6-NN Purity}$ (retaining $K = 1$ when maximum silhouette $< 0.15$). Clone-level expression is quantified as pseudobulk CP10k and adjusted for sequencing depth, epithelial purity (`EPCAM`), and differentiation via OLS regression.
+
+> [!NOTE]
+> **DNA 9p21 Loss Gate**: Clone median pre-denoise chr9p21 CNV ≤ `0.93`, reference-standardized $z \le -1.5$, and either HMM-i6 loss across ≥ `30%` of chr9p21 genes or `chr9p21 − chr9q ≤ −0.05`.
+>
+> **Cis-RNA Depletion Criteria**: `MTAP_low` requires clone pseudobulk CP10k ratios ≤ `0.35` relative to both matched diploid references and the epithelial baseline; `CDK_low` requires *CDKN2A* or *CDKN2B* ratio ≤ `0.35` relative to the epithelial baseline.
+
+| Stratum | Class Label | DNA 9p21 Gate | Cis-RNA and Context Criteria | Biological Interpretation |
+| :-: | :--- | :---: | :--- | :--- |
+| 1 | `Strict_9p21_MTAP_CoDel` | Pass | `MTAP_low` and `CDK_low` | High-confidence homozygous 9p21/*MTAP* co-deletion |
+| 2 | `Strict_9p21_CDKN2A_Loss_MTAP_Retained` | Pass | Excluding Stratum 1; *CDKN2A* ≤ `0.15` CP10k, HMM loss ≥ `0.50`, diff. epi `< 0.30` | Focal *CDKN2A* deletion sparing *MTAP* |
+| 3 | `Chr9p_Hemizygous_Loss` | Pass | All remaining DNA-loss clones | Hemizygous 9p loss or partial dosage reduction |
+| 4 | `Focal_MTAP_Silent_NoCNV` | Fail | `MTAP_low` and diff. epi `< 0.50` | Candidate micro-deletion or epigenetic *MTAP* silencing |
+| 5 | `Diploid_Normal_Epi` | Fail | Excluding Stratum 4; diff. epi ≥ `0.45` and HMM loss `< 0.10` | Diploid differentiated normal epithelium |
+| 6 | `9p21_Intact_Malignant` | Fail | All remaining clones | Malignant clones retaining intact 9p21/*MTAP* |
+
+### Validation Framework
+
+1. **Threshold sensitivity (Pillar 1)**: Re-evaluates calls across a 45-combination grid (`CNV ∈ {0.88, 0.90, 0.92, 0.93, 0.95}`, `MTAP ratio ∈ {0.25, 0.35, 0.45}`, `HMM loss ∈ {0.20, 0.30, 0.50}`) to quantify per-clone stability.
+2. **Threshold-free separation (Pillar 2)**: Evaluates OLS cis-expression residual z-scores and `chr9p21 − chr9q` differences against intact malignant clones using two-sided Mann-Whitney U tests, Cliff's δ, and Spearman correlations.
+3. **Cis/trans specificity (Pillar 3)**: Tests all retained chr9p versus chr9q genes with Benjamini-Hochberg FDR adjustment (`FDR < 0.05`), projects clone labels onto single-cell coordinates for concentric microenvironment ring analysis (`0–30`, `30–80`, and `80–150 μm`), scores tumor-intrinsic pathways, and performs paired Wilcoxon tests within heterogeneous ROIs.
+
+---
+
+## Output Structure
+
+```text
 results/
-├── batch_run_summary.csv                    # per-sample/stage status + timing
-├── cohort_all_clones_9p21_loss_calls.csv    # concatenated clone calls
-├── cohort_roi_level_9p21_summary.csv        # concatenated ROI summaries
-├── figures/                                 # cohort-level plots (optional)
+├── batch_run_summary.csv                       # Per-sample and per-stage execution status and runtime
+├── cohort_all_clones_9p21_loss_calls.csv       # Concatenated clone calls across all samples
+├── cohort_roi_level_9p21_summary.csv           # Concatenated ROI summaries across all samples
+├── figures/cohort_9p21_layer_summary.png       # Cohort layer composition and chr9p21 CNV overview
 └── <sample_id>/
-    ├── inputs/                              # Stage 1
-    │   ├── counts.mtx / genes.tsv / barcodes.tsv
-    │   ├── annotations.txt / ref_groups.txt
-    │   ├── gene_order_autosomes.tsv
-    │   ├── metacell_metadata.csv
-    │   ├── cell_to_metacell.csv.gz
-    │   └── roi_summary_qc.csv
-    ├── infercnv/                            # Stage 2
-    │   ├── extracted/
-    │   │   ├── arm_cnv_pre_denoise.csv.gz
-    │   │   ├── arm_cnv_denoised.csv.gz
-    │   │   ├── chr9_genes_pre_denoise.csv.gz (target-chr alias)
-    │   │   ├── metacell_cnv_summary.csv
-    │   │   ├── roi_level_summary.csv
-    │   │   ├── SpatialInferCNV_subtrees.csv
-    │   │   ├── retained_targetchr_genes.csv
-    │   │   ├── sessionInfo.txt
-    │   │   └── SUCCESS
-    │   └── infercnv.observations.txt / infercnv.references.txt (if emitted)
-    ├── clonal_analysis/                     # Stage 3
-    │   ├── all_clones_9p21_loss_calls.csv
-    │   ├── all_metacells_clone_assignments.csv
-    │   ├── roi_level_9p21_summary.csv
-    │   ├── core_level_9p21_summary.csv
-    │   └── infercnv_subcluster_9p21_summary.csv
-    ├── validation/                          # Stage 3
-    │   ├── sensitivity_grid_results.csv
-    │   ├── sensitivity_clone_stability.csv
-    │   ├── regression_and_delta9p_validation.csv
-    │   ├── cis_chr9_gene_validation.csv
-    │   ├── single_cell_clone_assignments.csv.gz
-    │   ├── trans_tme_clone_rings.csv
-    │   ├── trans_tme_group_tests.csv
-    │   ├── intrinsic_clone_scores.csv
-    │   ├── intrinsic_pathway_tests.csv
-    │   └── within_roi_heterogeneous_tests.csv
-    └── figures/                             # Stage 4
-        └── *.png
+    ├── inputs/                                 # Stage 1: counts.mtx, gene order, metacell metadata, ROI QC
+    ├── infercnv/extracted/                     # Stage 2: pre/denoise/HMM matrices, 39-arm CNV, subtrees, SUCCESS
+    ├── clonal_analysis/                        # Stage 3: clone calls, metacell labels, ROI and subcluster summaries
+    ├── validation/                             # Stage 3: sensitivity grid, OLS/cis tests, TME rings, pathway scores
+    └── figures/                                # Stage 4: dual_evidence_clone_scatter.png, genomewide_sicnv_heatmap.png
 ```
 
-### Key tables
+<details>
+<summary>Detailed Output File Manifest</summary>
 
-- **`all_clones_9p21_loss_calls.csv`** — one row per clone: ROI, clone id, the
-  six-layer `layer`, DNA evidence (`dna_9p21_loss`, CNV median, z, HMM loss
-  fraction, 9p-9q delta), RNA evidence (CP10k, ratios, OLS residual z), subtype
-  fractions, size, and subcluster/subtree support.
-- **`all_metacells_clone_assignments.csv`** — metacell-level clone and layer
-  labels with coordinates and QC fields.
-- **`roi_level_9p21_summary.csv`** — per-ROI dominant layer, presence of loss /
-  intact layers, and clone counts.
-- **`validation/sensitivity_grid_results.csv`** —
-  **`validation/sensitivity_clone_stability.csv`** — per-threshold call counts
-  and per-clone call stability over the CNV / MTAP / HMM grid.
-- **`validation/regression_and_delta9p_validation.csv`** — Mann-Whitney /
-  Spearman separation of DNA and RNA metrics versus intact clones.
-- **`validation/cis_chr9_gene_validation.csv`** — cis chr9 gene-level
-  separation with BH-FDR.
-- **`validation/trans_tme_clone_rings.csv` / `validation/trans_tme_group_tests.csv`**
-  — ring-resolved neighborhood composition and tests (Xenium single cells only).
-- **`validation/single_cell_clone_assignments.csv.gz`** — single-cell clone /
-  layer / ring assignments.
-- **`validation/intrinsic_clone_scores.csv` / `validation/intrinsic_pathway_tests.csv`**
-  — clone-level tumour-intrinsic pathway scores and tests (requires `--h5ad`).
-- **`validation/within_roi_heterogeneous_tests.csv`** — within-ROI loss vs
-  intact clone and metacell heterogeneity tests.
+- **Stage 1 (`inputs/`)**: `counts.mtx`, `genes.tsv`, `barcodes.tsv`, `annotations.txt`, `ref_groups.txt`, `gene_order_autosomes.tsv`, `metacell_metadata.csv`, `cell_to_metacell.csv.gz`, `roi_summary_qc.csv`.
+- **Stage 2 (`infercnv/extracted/`)**: `arm_cnv_pre_denoise.csv.gz`, `arm_cnv_denoised.csv.gz`, `chr9_genes_pre_denoise.csv.gz`, `chr9_genes_denoised.csv.gz`, `chr9_genes_hmm_i6.csv.gz` (plus generic `targetchr_genes_*.csv.gz`), `metacell_cnv_summary.csv`, `roi_level_summary.csv`, `retained_targetchr_genes.csv`, `SpatialInferCNV_subtrees.csv`, `sessionInfo.txt`, `SUCCESS`.
+- **Stage 3 (`clonal_analysis/` and `validation/`)**: `all_clones_9p21_loss_calls.csv`, `all_metacells_clone_assignments.csv`, `roi_level_9p21_summary.csv`, `core_level_9p21_summary.csv`, `infercnv_subcluster_9p21_summary.csv`, `sensitivity_grid_results.csv`, `sensitivity_clone_stability.csv`, `regression_and_delta9p_validation.csv`, `cis_chr9_gene_validation.csv`, `single_cell_clone_assignments.csv.gz`, `trans_tme_clone_rings.csv`, `trans_tme_group_tests.csv`, `intrinsic_clone_scores.csv`, `intrinsic_pathway_tests.csv`, `within_roi_heterogeneous_tests.csv`.
+- **Stage 4 (`figures/`)**: `dual_evidence_clone_scatter.png`, `genomewide_sicnv_heatmap.png`.
+
+</details>
 
 ---
 
-## Methodology / 方法学
+## Configuration
 
-### Stage 1 — spatial units and references
+All biological thresholds, cell-type mappings, contamination filters, and plotting parameters are centralized in [`configs/default_config.yaml`](configs/default_config.yaml) so new cohorts can be processed without modifying source code.
 
-- **Metacell mode**: epithelial cells (observation types and, if provided,
-  invasive subtypes) are clustered with KMeans on `(x, y)` within each ROI,
-  targeting `metacell.epi_target` cells per metacell. Reference lineages are
-  aggregated separately toward `metacell.ref_target`, capped at
-  `ref_max_per_type` and downsampled to `ref_downsample_to`.
-- **Spot mode**: every spot is a spatial unit; references are selected by spot
-  class or cell type.
-- References are decontaminated by removing units with epithelial marker counts
-  above `decontam.max_counts` for any `decontam.markers`.
+<details>
+<summary>Configuration Block Summary</summary>
 
-### Stage 2 — SpatialInferCNV / inferCNV
+| Section | Key Parameters | Role |
+| :--- | :--- | :--- |
+| `gene_order_path` / `gtf_path` | `gtf_cache_name` | GRCh38 autosomal gene coordinate reference |
+| `obs` / `spatial` | `celltype_col`, `subtype_col`, `roi_col`, `coords_key`, `spatial_unit` | AnnData column mapping and spatial unit mode |
+| `celltype` | `type_map`, `observation_types`, `ref_group_map`, `ref_order` | Observation and diploid reference lineage mapping |
+| `decontam` | `markers` (`EPCAM`, `CLDN18`), `max_counts` (`1`) | Epithelial contamination screen for reference cells |
+| `metacell` | `epi_target` (`35`), `ref_target` (`45`), `min_mc_cells` (`10`), `min_mc_counts` (`2000`) | Spatial aggregation QC and stratified downsampling |
+| `infercnv` | `cutoff` (`0.1`), `window_length_xenium` (`25`), `window_length_visium` (`101`), `sd_amplifier` (`1.5`), `hmm_type` (`i6`) | SpatialInferCNV and inferCNV inference parameters |
+| `target` | `chr` (`chr9`), `start` (`21000000`), `end` (`22500000`), `core_genes` | Target locus coordinates and landmark genes |
+| `classification` | `cnv_thr` (`0.93`), `z_ref_thr` (`-1.5`), `hmm_thr` (`0.30`), `mtap_ratio_thr` (`0.35`) | Dual-evidence six-layer thresholds |
+| `clustering` | `K_candidates` (`[2, 3, 4]`), `silhouette_min` (`0.15`), `spatial_knn` (`6`) | Intra-ROI Ward.D2 and spatial purity parameters |
+| `sensitivity` / `tme` | `cnv_grid`, `mtap_grid`, `hmm_grid`, `ring_radii` (`[30, 80, 150]`) | Validation grid and concentric TME distance bands |
+| `plot` | `vmin` (`0.85`), `vmax` (`1.15`), `max_plot_cells_heatmap` (`2000`), `dpi` (`300`) | Figure display limits and resolution |
 
-`infercnv::run` is called with `cutoff`, `denoise`, `sd_amplifier`, HMM `i6`,
-Leiden tumor subclusters, and a platform-specific `window_length`
-(`window_length_xenium`, `window_length_visium`, or an explicit override). The
-script extracts 39 autosomal arms (chr1-22 p/q, excluding acrocentric p arms),
-the target-chromosome gene matrix, per-metacell summaries, ROI summaries, and
-SpatialInferCNV subtrees. All matrices are strictly read-only after extraction.
-
-### Stage 3 — clone calling with dual evidence
-
-1. **Clustering**: within each ROI, tumor metacells are standardized across the
-   39 arms and clustered with Ward.D2. `K` is chosen from `clustering.K_candidates`
-   by `0.6 * silhouette + 0.4 * spatial-6NN purity`; if the best silhouette is
-   below `silhouette_min`, the ROI is treated as one clone.
-2. **RNA ratios**: clone pseudobulk CP10k is compared with same-ROI diploid
-   references, slide-level references, and the epithelial median. Depth / purity
-   / differentiation effects are regressed out (OLS residual z), degrading
-   gracefully when covariates are missing.
-3. **Six layers** (dual evidence):
-   - **Strict_9p21_MTAP_CoDel** — DNA 9p21 loss + MTAP low + CDKN2A/B low.
-   - **Strict_9p21_CDKN2A_Loss_MTAP_Retained** — DNA loss + CDKN2A absolute/HMM
-     evidence with differentiation context, MTAP not low.
-   - **Chr9p_Hemizygous_Loss** — DNA loss without the RNA co-deletion pattern.
-   - **Focal_MTAP_Silent_NoCNV** — MTAP low RNA without DNA loss.
-   - **Diploid_Normal_Epi** — no DNA loss, differentiated, no HMM loss signal.
-   - **9p21_Intact_Malignant** — remaining tumor clones.
-4. **Three validation pillars**:
-   - **Sensitivity** — re-calls over a grid of CNV / MTAP / HMM thresholds.
-   - **Statistical separation** — Mann-Whitney / Spearman tests versus intact
-     clones for DNA and RNA metrics.
-   - **Spatial / cis specificity** — BH-FDR cis chr9p versus chr9q gene sets;
-     optional single-cell TME rings (`tme.ring_radii`) and within-ROI
-     heterogeneity; optional intrinsic-pathway scores from the input `h5ad`.
-
-### Stage 4 — figures
-
-Per sample: a dual-evidence scatter (DNA CNV versus MTAP ratio or residual z,
-colored by layer) and, when `infercnv.observations.txt`/`references.txt` exist, a
-genome-wide denoised siCNV heatmap with adaptive stratified sampling and target
-region markers. Cohort mode aggregates layer composition and CNV trends.
+</details>
 
 ---
 
-## Configuration / 配置
+## Reproducibility
 
-`configs/default_config.yaml` is fully documented inline. The most frequently
-adjusted blocks are:
-
-| block | purpose |
-|---|---|
-| `seed`, `metadata_genes` | reproducibility and QC genes |
-| `obs` | column mapping for cell type, ROI, coordinates, totals |
-| `spatial` | `coords_key`, default `spatial_unit` |
-| `celltype` | label mapping, observation types, reference lineages |
-| `decontam` | epithelial marker screen for references |
-| `metacell` | target sizes, minimum cells/counts, reference caps |
-| `infercnv` | cutoff, window length, sd amplifier, HMM, threads, resume |
-| `target` | target chromosome/region and core + landmark genes |
-| `classification` | dual-evidence thresholds and layer order |
-| `clustering` | K candidates, silhouette floor, spatial kNN, score weights |
-| `sensitivity` | CNV / MTAP / HMM grids |
-| `tme` | ring radii and minimum cells per group |
-| `plot` | heatmap limits, sampling cap, DPI, scatter metric |
-
-Thresholds in `classification` are exposed rather than hardcoded, so a new
-cohort can recalibrate without editing code.
+- Fixed random seeds control K-means aggregation, stratified sampling, and clustering; Ward.D2 clustering is deterministic for identical inputs.
+- Stage 2 exports R package provenance (`sessionInfo.txt`), and `run_batch.py` logs per-sample commands, exit codes, and runtimes to `batch_run_summary.csv`.
+- Input `.h5ad` files are opened strictly read-only; no dataset-specific gene counts, sample identifiers, or local user paths are hardcoded.
 
 ---
 
-## Reproducibility notes / 可复现性说明
+## Citation
 
-- Fixed `seed` drives sampling and clustering; KMeans and Ward are deterministic
-  for a given input and seed.
-- Stage 2 records `sessionInfo.txt`; Stage 1 writes a QC table per ROI.
-- `run_batch.py` records per-sample status and wall time in
-  `batch_run_summary.csv`.
-- The pipeline never modifies input `h5ad` files and never writes outside
-  `--out-dir` and `--tmp-dir`.
-- No absolute user paths or panel-specific constants are embedded in the code;
-  gene counts, ROI ids, and clone ids are derived at runtime.
+If you use this workflow, please cite the underlying statistical methods and software packages:
+
+- Patel AP *et al.* Single-cell RNA-seq highlights intratumoral heterogeneity in primary glioblastoma. *Science* **344**, 1396–1401 (2014).
+- Tirosh I *et al.* Dissecting the multicellular ecosystem of metastatic melanoma by single-cell RNA-seq. *Science* **352**, 189–196 (2016).
+- Erickson A *et al.* Spatially resolved clonal copy number alterations in benign and malignant tissue. *Nature* **608**, 360–367 (2022).
+- Virshup I *et al.* anndata: Annotated data. *Bioinformatics* (2021).
+- Pedregosa F *et al.* Scikit-learn: Machine learning in Python. *J. Mach. Learn. Res.* **12**, 2825–2830 (2011).
 
 ---
 
-## Citations / 引用
-
-If you use this pipeline, please cite the underlying methods and tools:
-
-- inferCNV / CopyKAT-style single-cell CNV inference:
-  Patel AP et al. *Science* 2014; Tirosh I et al. *Nature* 2016.
-- SpatialInferCNV and inferCNV software (vendor distributions).
-- anndata: Virshup I et al. *Bioinformatics* 2021.
-- scikit-learn: Pedregosa F et al. *JMLR* 2011.
-- matplotlib: Hunter JD. *Computing in Science & Engineering* 2007.
-- statsmodels: Seabold S, Perktold J. *SciPy* 2010.
-
-Please also cite the original study that generated your spatial data.
-
----
-
-## Disclaimer / 免责声明
-
-This software is for **research use only**. It is not a medical device and must
-not be used for clinical diagnosis, treatment decisions, or patient management.
-CNV and 9p21/MTAP calls from spatial transcriptomics are computational
-inferences; validate findings with orthogonal assays before biological or
-clinical interpretation. The authors provide no warranty and accept no liability
-for use of the software or its outputs.
-
-本软件仅供科研使用，不构成医疗器械或临床诊断依据。空间转录组推断的 CNV 与
-9p21/MTAP 判读均为计算推断，需经正交实验验证后方可用于生物学或临床解释。
-
----
+> [!CAUTION]
+> **Research Use Only**: This software is provided strictly for academic research. Spatial copy-number and 9p21/*MTAP* calls represent computational inferences and should be confirmed by orthogonal molecular assays (e.g., DNA sequencing, FISH, or immunohistochemistry) prior to biological or clinical interpretation.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+This project is released under the [MIT License](LICENSE).

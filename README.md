@@ -12,7 +12,6 @@ A reproducible, configuration-driven batch pipeline for spatially resolved somat
 ## Contents
 
 - [Overview](#overview)
-- [Analytical Workflow](#analytical-workflow)
 - [Installation](#installation)
 - [Input Specification](#input-specification)
 - [Usage](#usage)
@@ -38,47 +37,6 @@ This pipeline addresses both limitations through a four-stage batch framework co
 | **Dual-evidence clonal calling** | Integrates pre-denoise chr9p21 CNV, reference-standardized z-scores, HMM-i6 loss fractions, intra-arm `chr9p21 − chr9q` differences, pseudobulk CP10k ratios, and OLS expression residual z-scores across six mutually exclusive layers. |
 | **Three-pillar validation** | Automatically executes a 45-combination threshold sensitivity grid, threshold-free continuous separation tests (Mann-Whitney U, Cliff's δ, Spearman), cis chr9p vs. chr9q BH-FDR tests, and single-cell concentric microenvironment ring profiling. |
 | **Cohort batch orchestration** | `run_batch.py` manages per-sample execution, checkpoint resumption (`--resume`), dry-run inspection (`--dry-run`), isolated scratch storage, and cohort-level table and figure aggregation. |
-
----
-
-## Analytical Workflow
-
-```mermaid
-flowchart TD
-    IN["Sample Manifest (samples.csv) + Configuration (config.yaml)<br/>AnnData (.h5ad) with optional cell-type and ROI polygon tables"] --> S1
-
-    subgraph S1["Stage 1: Input Preparation and Reference Purification (Python)"]
-        A1["GRCh38 Autosomal Gene Alignment (chr1–chr22)"] --> A2["ROI Assignment (FOV Polygons, obs Column, or Whole Slide)"]
-        A2 --> A3["Spatial Metacells (K-means) or Direct Spot Mode<br/>Reference Decontamination and Stratified Downsampling"]
-    end
-
-    S1 --> S2
-
-    subgraph S2["Stage 2: Copy-Number Inference and Extraction (R)"]
-        B1["SpatialInferCNV / inferCNV<br/>Leiden Subclusters, Denoising, and HMM-i6"] --> B2["Pre-Denoise, Denoised, and HMM-i6 Matrices<br/>39 Autosomal Arms, chr9p21 Locus, and Subtrees"]
-    end
-
-    S2 --> S3
-
-    subgraph S3["Stage 3: Clonal Decomposition, Classification, and Validation (Python)"]
-        C1["Intra-ROI Ward.D2 Clustering (39 Arms)<br/>Optimal K = 0.6 × Silhouette + 0.4 × Spatial 6-NN Purity"] --> C2["Pseudobulk CP10k Ratios and OLS Residual z-Scores<br/>Six-Layer Dual-Evidence Classification"]
-        C2 --> C3["Three-Pillar Validation<br/>45-Grid Sensitivity, Continuous Tests, Cis 9p vs. 9q, and TME Rings"]
-    end
-
-    S3 --> S4
-
-    subgraph S4["Stage 4: Visualization and Cohort Aggregation (Python)"]
-        D1["Dual-Evidence Quadrant Scatter"]
-        D2["Genome-Wide Denoised CNV Heatmap"]
-        D3["Merged Cohort Tables and Summary Figures"]
-    end
-
-    style IN fill:#F8FAFC,stroke:#475569,color:#0F172A
-    style S1 fill:#F8FAFC,stroke:#334155,color:#0F172A
-    style S2 fill:#F1F5F9,stroke:#1E3A8A,color:#0F172A
-    style S3 fill:#FEF2F2,stroke:#991B1B,color:#0F172A
-    style S4 fill:#F8FAFC,stroke:#334155,color:#0F172A
-```
 
 ---
 

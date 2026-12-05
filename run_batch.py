@@ -54,10 +54,11 @@ def sentinel_for(stage, sdir):
     return None
 
 
-def build_commands(stage, row, cfg, get, sdir, out_dir, tmp_dir, args):
+def build_commands(stage, row, cfg, get, sdir, out_dir, tmp_dir, args, config_path=None):
     py = args.python_bin
     rs = args.rscript_bin
     sample_id = row["sample_id"]
+    config_path = config_path or args.config
     platform = str(row.get("platform", "xenium") or "xenium")
     spatial_unit = str(row.get("spatial_unit", "") or "") or get("spatial.spatial_unit", "metacell")
     counts_layer = str(row.get("counts_layer", "") or "")
@@ -67,7 +68,7 @@ def build_commands(stage, row, cfg, get, sdir, out_dir, tmp_dir, args):
     if stage == 1:
         cmd = [py, str(ROOT / "scripts" / "01_prepare_inputs.py"),
                "--sample-id", sample_id, "--h5ad", str(row["h5ad_path"]),
-               "--config", str(args.config), "--out-dir", os.path.join(sdir, "inputs"),
+               "--config", str(config_path), "--out-dir", os.path.join(sdir, "inputs"),
                "--tmp-dir", tmp_dir, "--platform", platform, "--spatial-unit", spatial_unit]
         if celltype_csv:
             cmd += ["--celltype-csv", celltype_csv]
@@ -93,13 +94,18 @@ def build_commands(stage, row, cfg, get, sdir, out_dir, tmp_dir, args):
                "--target-start", str(int(get("target.start", 21000000))),
                "--target-end", str(int(get("target.end", 22500000))),
                "--core-genes", ",".join(core_genes),
+               "--analysis-mode", str(get("infercnv.analysis_mode", "subclusters")),
+               "--partition-method", str(get("infercnv.tumor_subcluster_partition_method", "leiden")),
+               "--leiden-resolution", str(get("infercnv.leiden_resolution", "auto")),
+               "--hmm-type", str(get("infercnv.hmm_type", "i6")),
+               "--bayes-max-p-normal", str(get("infercnv.bayes_max_p_normal", 0)),
                "--seed", str(int(get("seed", 1))),
-               "--resume", "true" if (args.resume or get("infercnv.resume_mode", True)) else "false"]
+               "--resume", "true" if (args.resume and get("infercnv.resume_mode", True)) else "false"]
         return cmd
     if stage == 3:
         cmd = [py, str(ROOT / "scripts" / "03_call_9p21_mtap_clones.py"),
                "--sample-id", sample_id, "--sample-dir", sdir,
-               "--config", str(args.config), "--tmp-dir", tmp_dir]
+               "--config", str(config_path), "--tmp-dir", tmp_dir]
         h5 = str(row.get("h5ad_path", "") or "")
         if h5 and os.path.exists(h5):
             cmd += ["--h5ad", h5]
@@ -107,7 +113,7 @@ def build_commands(stage, row, cfg, get, sdir, out_dir, tmp_dir, args):
     if stage == 4:
         return [py, str(ROOT / "scripts" / "04_plot_cnv_summary.py"),
                 "--sample-id", sample_id, "--sample-dir", sdir,
-                "--config", str(args.config), "--tmp-dir", tmp_dir,
+                "--config", str(config_path), "--tmp-dir", tmp_dir,
                 "--out-dir", os.path.join(sdir, "figures")]
     raise ValueError("Unknown stage %s" % stage)
 
@@ -185,11 +191,28 @@ def main():
         sample_id = str(row["sample_id"])
         sdir = os.path.join(out_dir, sample_id)
         common.ensure_dir(sdir)
+        # A cohort can contain different tumor lineages, panels and calibrations.
+        sample_cfg = cfg
+        override = str(row.get("config_path", "") or "")
+        if override:
+            override_path = Path(override).expanduser()
+            if not override_path.is_absolute():
+                override_path = Path(args.samples).resolve().parent / override_path
+            sample_cfg = common._deep_merge(cfg, common.load_config(override_path))
+        effective_path = Path(sdir) / "run_metadata" / "effective_config.yaml"
+        if args.resume and effective_path.exists() and common.load_config(effective_path) != sample_cfg:
+            raise SystemExit("%s: configuration changed; use a fresh output directory or rerun without --resume" % sample_id)
+        if args.resume and os.path.exists(os.path.join(sdir, "inputs", "annotations.txt")) and not os.path.exists(os.path.join(sdir, "inputs", "preparation_manifest.json")):
+            raise SystemExit("%s: legacy Stage-1 outputs; rerun all stages without --resume (schema v2)" % sample_id)
+        effective_path.parent.mkdir(parents=True, exist_ok=True)
+        with effective_path.open("w") as fh:
+            common.yaml.safe_dump(sample_cfg, fh, sort_keys=False)
+        sample_get = lambda k, d=None: common.cfg_get(sample_cfg, k, d)
         sample_t0 = time.time()
         status_overall = "OK"
         for stage in stages:
             sentinel = sentinel_for(stage, sdir)
-            cmd = build_commands(stage, row, cfg, get, sdir, out_dir, tmp_dir, args)
+            cmd = build_commands(stage, row, sample_cfg, sample_get, sdir, out_dir, tmp_dir, args, effective_path)
             rec = dict(sample_id=sample_id, stage=stage, stage_name=STAGE_NAMES.get(stage, str(stage)),
                        status="", exit_code="", elapsed_sec="", start_time="", end_time="",
                        log_file="", command=" ".join(cmd))

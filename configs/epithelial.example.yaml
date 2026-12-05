@@ -1,0 +1,16 @@
+# Replace these example obs column names and labels with your annotations.
+selection:
+  observation:
+    celltype: [Epithelial cells]
+    region: [Tumor_ROI_1, Tumor_ROI_2]
+  reference:
+    cnv_role: [Reference]
+obs:
+  celltype_col: celltype
+reference:
+  lineage_matched: false  # set true only if your ref is a matched benign lineage
+spatial:
+  coordinate_unit: um  # set only after checking your input coordinate system
+# Optional organ/panel-specific screening; no default CLDN18 or EPCAM requirement.
+decontam:
+  markers: []

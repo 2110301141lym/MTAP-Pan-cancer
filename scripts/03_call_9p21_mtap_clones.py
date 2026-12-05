@@ -5,7 +5,7 @@ three-pillar validation.
 
 Reads Stage-1 inputs and Stage-2 `extracted/` products (read-only), performs
 Ward.D2 sub-cloning of each ROI on 39 autosomal-arm CNV profiles, aggregates
-clone-level CNV + RNA evidence, assigns the six-layer dual-evidence class, and
+clone-level CNV + RNA evidence, assigns a DNA x MTAP RNA quadrant, and
 runs sensitivity / regression / cis-trans validation.
 
 Usage
@@ -28,6 +28,7 @@ Outputs (sample_dir/clonal_analysis, sample_dir/validation):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import warnings
@@ -44,15 +45,9 @@ from sklearn.metrics import silhouette_score
 warnings.filterwarnings("ignore")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import pan_cancer as pc  # noqa: E402
 
-LAYER_ORDER_DEFAULT = [
-    "Strict_9p21_MTAP_CoDel",
-    "Strict_9p21_CDKN2A_Loss_MTAP_Retained",
-    "Chr9p_Hemizygous_Loss",
-    "Focal_MTAP_Silent_NoCNV",
-    "Diploid_Normal_Epi",
-    "9p21_Intact_Malignant",
-]
+LAYER_ORDER_DEFAULT = pc.LAYER_ORDER
 
 
 def pb_cp10k(gene_sum, total_sum):
@@ -128,8 +123,8 @@ def safe_ols_resid(y, cov, fit_mask=None):
     try:
         mod = sm.OLS(yf, Xf).fit()
         Xall = sm.add_constant(cov, has_constant="add")
-        resid = y - Xall @ mod.params.values
-        r = mod.resid.values
+        resid = y - Xall @ np.asarray(mod.params)
+        r = np.asarray(mod.resid)
         rmean, rstd = float(np.mean(r)), float(np.std(r, ddof=0))
         return (resid - rmean) / rstd if rstd > 0 else np.full(len(y), np.nan)
     except Exception:
@@ -177,24 +172,22 @@ def main():
     seed = int(get("seed", 1))
     np.random.seed(seed)
 
-    # thresholds
-    CTHR = float(get("classification.cnv_thr", 0.93))
-    ZTHR = float(get("classification.z_ref_thr", -1.5))
-    HTHR = float(get("classification.hmm_thr", 0.30))
-    DTHR = float(get("classification.delta_9p_9q_thr", -0.05))
-    MTHR = float(get("classification.mtap_ratio_thr", 0.35))
-    KTHR = float(get("classification.cdk_ratio_thr", 0.35))
-    C2THR = float(get("classification.cdkn2a_cp10k_thr", 0.15))
-    C2HMM = float(get("classification.cdkn2a_hmm_thr", 0.50))
-    DIFF_N = float(get("classification.diff_epi_normal_thr", 0.45))
-    DIFF_S = float(get("classification.diff_epi_silent_thr", 0.50))
-    DIFF_C = float(get("classification.diff_epi_cdkn2a_thr", 0.30))
     LAYER_ORDER = get("classification.layer_order", LAYER_ORDER_DEFAULT) or LAYER_ORDER_DEFAULT
+    if set(LAYER_ORDER) != set(pc.LAYER_ORDER):
+        raise ValueError("Use the schema-v2 four-quadrant labels; see README migration notes")
+    # Ordering in figures may be configured; evidence semantics never depend on it.
+    LAYER_ORDER = list(pc.LAYER_ORDER)
+    if get("classification.cdkn2a_cp10k_thr") is not None:
+        raise ValueError("Absolute CDKN2A CP10k calling was removed; use relative baseline ratios")
 
     core_genes = get("target.core_genes", ["MTAP", "CDKN2A", "CDKN2B"]) or ["MTAP", "CDKN2A", "CDKN2B"]
     G_MTAP = get("classification.mtap_gene", core_genes[0] if core_genes else "MTAP")
     G_CDK = get("classification.cdk_genes", [g for g in core_genes if g != G_MTAP][:2]) or ["CDKN2A", "CDKN2B"]
     G_C2A = G_CDK[0] if G_CDK else "CDKN2A"
+    if G_MTAP not in core_genes:
+        raise ValueError("classification.mtap_gene must be included in target.core_genes")
+    if get("target.chr", "chr9") != "chr9":
+        raise ValueError("The 9p21/MTAP caller requires target.chr=chr9")
 
     # clustering params
     min_cells = int(get("clustering.min_cells_per_core", 25))
@@ -209,6 +202,14 @@ def main():
 
     # ------------------------------------------------------------------ load
     meta = pd.read_csv(os.path.join(inputs_dir, "metacell_metadata.csv"))
+    manifest_path = os.path.join(inputs_dir, "preparation_manifest.json")
+    if not os.path.exists(manifest_path):
+        raise ValueError("Stage-1 platform/purity provenance is missing; rerun Stage 1 with schema v2")
+    with open(manifest_path) as fh:
+        context = json.load(fh)
+    for col in ("tumor_fraction", "tumor_rna_fraction", "normal_fraction"):
+        if col not in meta:
+            raise ValueError("Missing %s; rerun Stage 1" % col)
     cnv = pd.read_csv(os.path.join(ex, "metacell_cnv_summary.csv"))
     arm_pre = pd.read_csv(os.path.join(ex, "arm_cnv_pre_denoise.csv.gz"))
     tchr_file = os.path.join(ex, "chr9_genes_pre_denoise.csv.gz")
@@ -219,6 +220,17 @@ def main():
     if not os.path.exists(ret_file):
         ret_file = os.path.join(ex, "retained_targetchr_genes.csv")
     ret = pd.read_csv(ret_file)
+    # Same-arm flanks exclude the target interval; chr9q is descriptive only.
+    target_mask = ret["in_target_region"].map(common.as_bool)
+    flank_genes = ret.loc[(ret["arm"] == "p") & ~target_mask, "gene"]
+    target_genes = ret.loc[target_mask, "gene"]
+    gene_matrix = tchr_pre.set_index("gene")
+    flanks = gene_matrix.index.intersection(flank_genes)
+    if "chr9p_flank_cnv_pre" not in cnv:
+        flank_values = gene_matrix.loc[flanks].apply(pd.to_numeric, errors="coerce").mean(axis=0)
+        cnv["chr9p_flank_cnv_pre"] = cnv["metacell_id"].map(flank_values)
+    cnv["n_flank_genes"] = len(flanks)
+    cnv["n_target_genes"] = len(gene_matrix.index.intersection(target_genes))
     subtr = None
     if os.path.exists(os.path.join(ex, "SpatialInferCNV_subtrees.csv")):
         try:
@@ -229,22 +241,21 @@ def main():
     meta["epi"] = ~meta["is_reference"].astype(bool)
     epi_meta = meta[meta["epi"]].copy().reset_index(drop=True)
     ref_meta = meta[~meta["epi"]].copy()
-    log("metacells total=%d epi=%d ref=%d ; ROIs=%d",
+    log("units total=%d observations=%d ref=%d ; ROIs=%d",
         len(meta), len(epi_meta), len(ref_meta), epi_meta["roi_id"].nunique())
 
     merge_cols = [c for c in ["metacell_id", "infercnv_subcluster", "chr9p21_cnv_pre", "chr9p21_cnv_den",
                               "chr9p_cnv_pre", "chr9q_cnv_pre", "chr9p_cnv_den", "chr9q_cnv_den",
                               "hmm_9p21_mean_state", "hmm_9p21_loss_frac", "hmm_9p_loss_frac",
-                              "genome_cnv_burden_pre", "genome_cnv_burden_den"] if c in cnv.columns]
+                              "genome_cnv_burden_pre", "genome_cnv_burden_den", "chr9p_flank_cnv_pre",
+                              "n_flank_genes", "n_target_genes", "pre_denoise_available"] if c in cnv.columns]
     epi = epi_meta.merge(cnv[merge_cols], on="metacell_id", how="left", validate="one_to_one")
     if epi["chr9p21_cnv_pre"].isna().any():
         raise SystemExit("Missing chr9p21 CNV for some observed metacells; check Stage 2 output.")
     if "infercnv_subcluster" not in epi.columns:
         epi["infercnv_subcluster"] = np.nan
 
-    cnv_ref = cnv[cnv["is_reference"].astype(bool)] if "is_reference" in cnv.columns else cnv.iloc[0:0]
-    if len(cnv_ref) == 0:
-        cnv_ref = cnv[cnv["metacell_id"].isin(ref_meta["metacell_id"])]
+    cnv_ref = cnv[cnv["metacell_id"].isin(ref_meta["metacell_id"])]
     REF_MEAN = float(cnv_ref["chr9p21_cnv_pre"].mean())
     REF_STD = float(cnv_ref["chr9p21_cnv_pre"].std(ddof=0))
     if not np.isfinite(REF_STD) or REF_STD <= 0:
@@ -253,8 +264,8 @@ def main():
 
     epi["z_9p21_vs_ref"] = (epi["chr9p21_cnv_pre"] - REF_MEAN) / REF_STD
     epi["delta_9p21_minus_9q"] = epi["chr9p21_cnv_pre"] - epi["chr9q_cnv_pre"]
-    epi["mc_dna_loss"] = ((epi["chr9p21_cnv_pre"] <= CTHR) & (epi["z_9p21_vs_ref"] <= ZTHR)
-                          & ((epi["hmm_9p21_loss_frac"] >= HTHR) | (epi["delta_9p21_minus_9q"] <= DTHR)))
+    epi = pc.add_cnv_evidence(epi, cnv_ref, cfg)
+    epi["mc_dna_loss"] = epi["dna_9p21_loss"]
 
     # pseudobulk references -- one diploid baseline per core gene so that each
     # gene's ratio is normalised against its own reference expression.
@@ -267,6 +278,9 @@ def main():
     log("[%s] intra-ROI Ward.D2 clustering ...", "cluster")
     ARMS = [c for c in arm_pre.columns if c != "metacell_id"]
     arm_pre = arm_pre.set_index("metacell_id")
+    missing_arms = set(epi["metacell_id"]) - set(arm_pre.index)
+    if missing_arms:
+        raise ValueError("Missing arm CNV profiles for %d observation units" % len(missing_arms))
     for a in ARMS:
         arm_pre[a] = pd.to_numeric(arm_pre[a], errors="coerce")
     xy_of = epi.set_index("metacell_id")[["x_mean", "y_mean"]]
@@ -285,7 +299,11 @@ def main():
         n = len(ids)
         if n < min_cells or n < 12:
             return np.zeros(n, dtype=np.int64), 1, np.nan, 1.0, "small"
-        X = arm_pre.loc[ids, ARMS].values.astype(float)
+        # Some targeted panels cover no genes on a particular chromosome arm.
+        usable = [arm for arm in ARMS if arm_pre.loc[ids, arm].notna().any()]
+        if not usable:
+            return np.zeros(n, dtype=np.int64), 1, np.nan, 1.0, "no_covered_arms"
+        X = arm_pre.loc[ids, usable].values.astype(float)
         # impute any missing arm means with the column median
         if np.isnan(X).any():
             colmed = np.nanmedian(X, axis=0)
@@ -392,6 +410,7 @@ def main():
             roi_id=roi, core_id=roi, clone_id=clone,
             K_core=core_K.get(roi), core_silhouette=core_sil.get(roi), core_K_rule=core_how.get(roi),
             n_mc=n_mc, n_cells=n_cells,
+            n_observation_items=n_cells, count_unit="spots" if context["spatial_unit"] == "spot" else "cells",
             frac_core_epi=(n_cells / core_epi_cells[roi]) if core_epi_cells.get(roi) else np.nan,
             med_genes=med_genes, mean_genes=mean_genes,
             spatial_6nn_purity=float(d["spatial_6nn_self_frac"].mean()),
@@ -409,6 +428,15 @@ def main():
             hmm_9p21_loss_frac=float(d["hmm_9p21_loss_frac"].mean()),
             hmm_9p_loss_frac=float(d["hmm_9p_loss_frac"].mean()),
             hmm_9p21_mean_state=float(d["hmm_9p21_mean_state"].mean()),
+            chr9p_flank_cnv_pre=float(d["chr9p_flank_cnv_pre"].mean()),
+            chr9p_flank_cnv_pre_median=float(d["chr9p_flank_cnv_pre"].median()),
+            n_flank_genes=int(d["n_flank_genes"].min()), n_target_genes=int(d["n_target_genes"].min()),
+            pre_denoise_available=bool(d.get("pre_denoise_available", pd.Series(True, index=d.index)).all()),
+            tumor_fraction=(wmean(d["tumor_fraction"], d["n_cells"]) if d["tumor_fraction"].notna().all() else np.nan),
+            tumor_rna_fraction=(wmean(d["tumor_rna_fraction"], d["total_counts"]) if d["tumor_rna_fraction"].notna().all() else np.nan),
+            normal_fraction=wmean(d["normal_fraction"], d["n_cells"]),
+            differentiation_score=wmean(pc.numeric(d, "differentiation_score"), d["n_cells"]),
+            platform=context["platform"], spatial_unit=context["spatial_unit"],
             genome_cnv_burden_pre=float(d["genome_cnv_burden_pre"].mean()),
             genome_cnv_burden_den=float(d["genome_cnv_burden_den"].mean()),
             top_subcluster=top_sc, top_subcluster_frac=top_frac,
@@ -425,11 +453,17 @@ def main():
             row["%s_ratio_vs_core_ref" % g] = (cp / core_ref_g if (np.isfinite(core_ref_g) and core_ref_g > 0 and np.isfinite(cp)) else np.nan)
             row["%s_ratio_vs_slide_ref" % g] = (cp / slide_ref_g if (np.isfinite(slide_ref_g) and slide_ref_g > 0 and np.isfinite(cp)) else np.nan)
             row["%s_ratio_vs_epi_med" % g] = (cp / em if (np.isfinite(em) and em > 0 and np.isfinite(cp)) else np.nan)
+        for g in get("regression.purity_markers", []):
+            row[g + "_cp10k"] = gene_pseudobulk(d, g)
+        for region in ("chr9p21", "chr9p", "chr9q", "chr9p_flank"):
+            row[region + "_unit_median_call"] = float(d[region + "_cnv_call"].median())
         rows.append(row)
     clones = pd.DataFrame(rows)
     clones["delta_9p21_minus_9q"] = clones["chr9p21_cnv_pre"] - clones["chr9q_cnv_pre"]
     clones["z_9p21_vs_ref"] = (clones["chr9p21_cnv_pre_median"] - REF_MEAN) / REF_STD
     clones["z_9p21_vs_ref_mean"] = (clones["chr9p21_cnv_pre"] - REF_MEAN) / REF_STD
+    clones = pc.add_cnv_evidence(clones, cnv_ref, cfg)
+    clones = pc.add_expression_evidence(clones, epi, ref_meta, core_genes, cfg)
     log("  clones: %d across %d ROIs", len(clones), clones["roi_id"].nunique())
 
     # ------------------------------------------------------------------ OLS residuals
@@ -437,55 +471,39 @@ def main():
     cov_parts, cov_names = [], []
     if "med_genes" in clones.columns:
         cov_parts.append(np.log(clones["med_genes"].clip(lower=1.0).values)); cov_names.append("log_med_genes")
-    if "EPCAM_cp10k" in clones.columns and clones["EPCAM_cp10k"].notna().any():
-        cov_parts.append(np.log1p(clones["EPCAM_cp10k"].clip(lower=0).fillna(0).values)); cov_names.append("log1p_EPCAM")
-    if "frac_diff_epi" in clones.columns and clones["frac_diff_epi"].notna().any():
-        cov_parts.append(clones["frac_diff_epi"].fillna(0).values); cov_names.append("frac_diff")
+    if clones["tumor_fraction"].notna().all():
+        cov_parts.append(clones["tumor_fraction"].values); cov_names.append("tumor_cell_fraction")
+    for marker in get("regression.purity_markers", []):
+        column = marker + "_cp10k"
+        if column in clones and clones[column].notna().all():
+            cov_parts.append(np.log1p(clones[column].clip(lower=0).values)); cov_names.append(column)
+    if get("regression.differentiation_col") and clones["differentiation_score"].notna().all():
+        cov_parts.append(clones["differentiation_score"].values); cov_names.append("calibrated_differentiation")
     cov = np.column_stack(cov_parts) if cov_parts else np.zeros((len(clones), 0))
-    # malignant baseline = everything except normal differentiated epithelium
-    diff_fit = clones["frac_diff_epi"].fillna(0.0).values
-    hmm_fit = clones["hmm_9p21_loss_frac"].fillna(1.0).values
-    baseline_mask = ~((diff_fit >= DIFF_N) & (hmm_fit < 0.10))
+    baseline_mask = (clones["normal_fraction"].values < float(get("classification.normal_fraction_thr", 0.8)))
     for g in core_genes:
-        y = np.log1p(clones["%s_cp10k" % g].clip(lower=0).fillna(0).values)
+        y = np.log1p(clones["%s_cp10k" % g].clip(lower=0).values)
         clones["%s_ols_resid_z" % g] = safe_ols_resid(y, cov, fit_mask=baseline_mask)
     log("  covariates: %s ; baseline fit set=%d/%d",
         ",".join(cov_names) if cov_names else "<intercept only>", int(baseline_mask.sum()), len(clones))
 
     # ------------------------------------------------------------------ classification
     log("[%s] dual-evidence layer assignment ...", "classify")
-    dna = ((clones["chr9p21_cnv_pre_median"] <= CTHR) & (clones["z_9p21_vs_ref"] <= ZTHR)
-           & ((clones["hmm_9p21_loss_frac"] >= HTHR) | (clones["delta_9p21_minus_9q"] <= DTHR)))
-    clones["dna_9p21_loss"] = dna.values
-    mt_low = ((clones["%s_ratio_vs_core_ref" % G_MTAP] <= MTHR)
-              & (clones["%s_ratio_vs_epi_med" % G_MTAP] <= MTHR)).values
-    cdk_low = np.zeros(len(clones), dtype=bool)
-    for g in G_CDK:
-        cdk_low |= (clones["%s_ratio_vs_epi_med" % g] <= KTHR).fillna(False).values
-    c2_abs = (clones["%s_cp10k" % G_C2A] <= C2THR).fillna(False).values
-    hmm2 = (clones["hmm_9p21_loss_frac"] >= C2HMM).fillna(False).values
-    diff = clones["frac_diff_epi"].fillna(0.0).values
-    dnav = dna.values
-
-    lay = np.array([LAYER_ORDER[-1]] * len(clones), dtype=object)  # default: Intact Malignant
-    l1 = dnav & mt_low & cdk_low
-    l2 = dnav & (~l1) & c2_abs & hmm2 & (diff < DIFF_C)
-    l3 = dnav & (~l1) & (~l2)
-    l4 = (~dnav) & mt_low & (diff < DIFF_S)
-    l5 = (~dnav) & (~l4) & (diff >= DIFF_N) & (clones["hmm_9p21_loss_frac"].fillna(1.0).values < 0.10)
-    lay[l1] = "Strict_9p21_MTAP_CoDel"
-    lay[l2] = "Strict_9p21_CDKN2A_Loss_MTAP_Retained"
-    lay[l3] = "Chr9p_Hemizygous_Loss"
-    lay[l4] = "Focal_MTAP_Silent_NoCNV"
-    lay[l5] = "Diploid_Normal_Epi"
-    clones["layer"] = lay
+    clones = pc.assign_layers(clones, cfg, G_MTAP, G_CDK)
     clone_layer = clones.set_index("clone_id")["layer"].to_dict()
     epi["layer"] = epi["clone_id"].map(clone_layer)
     log("  layer counts: %s", clones["layer"].value_counts().reindex(LAYER_ORDER).to_dict())
 
     # ------------------------------------------------------------------ write clone tables
-    base_cols = ["roi_id", "clone_id", "layer", "dna_9p21_loss", "K_core", "core_silhouette", "core_K_rule",
-                 "n_mc", "n_cells", "frac_core_epi", "med_genes", "mean_genes", "spatial_6nn_purity",
+    base_cols = ["roi_id", "clone_id", "layer", "call_status", "confidence", "DNA_9p21_loss", "RNA_MTAP_depleted",
+                 "dna_9p21_loss", "K_core", "core_silhouette", "core_K_rule",
+                 "platform", "spatial_unit", "tumor_fraction", "tumor_rna_fraction", "normal_fraction",
+                 "cnv_evaluable", "rna_evaluable", "cnv_scope", "cnv_support", "cnv_purity_model", "rna_purity_model",
+                 "call_reason", "reference_lineage_fallback", "normal_annotation_cnv_conflict", "dosage_interpretation",
+                 "chr9p21_cnv_call", "chr9p21_z_observed", "chr9p_cnv_call", "chr9q_cnv_call",
+                 "chr9p_flank_cnv_pre", "target_minus_9p_flank", "n_target_genes", "n_flank_genes",
+                 "MTAP_low", "CDK_low",
+                 "n_mc", "n_cells", "n_observation_items", "count_unit", "frac_core_epi", "med_genes", "mean_genes", "spatial_6nn_purity",
                  "frac_invasive_prolif", "frac_diff_epi", "EPCAM_cp10k", "CLDN18_cp10k", "MKI67_cp10k", "ERBB2_cp10k",
                  "chr9p21_cnv_pre", "chr9p21_cnv_den", "chr9p_cnv_pre", "chr9q_cnv_pre",
                  "chr9p21_cnv_pre_median", "chr9p21_cnv_den_median", "chr9p_cnv_pre_median", "chr9q_cnv_pre_median",
@@ -497,7 +515,8 @@ def main():
     gene_cols = []
     for g in core_genes:
         gene_cols += ["%s_cp10k" % g, "%s_1kG" % g, "%s_ratio_vs_core_ref" % g,
-                      "%s_ratio_vs_slide_ref" % g, "%s_ratio_vs_epi_med" % g, "%s_ols_resid_z" % g]
+                      "%s_ratio_vs_slide_ref" % g, "%s_ratio_vs_epi_med" % g, "%s_ols_resid_z" % g,
+                      g + "_baseline_cp10k", g + "_baseline_source", g + "_background_cp10k", g + "_ratio_call", g + "_ratio_unclipped"]
     out_cols = [c for c in base_cols + gene_cols if c in clones.columns]
     clones[out_cols].to_csv(os.path.join(cla, "all_clones_9p21_loss_calls.csv"), index=False)
 
@@ -518,17 +537,22 @@ def main():
             sub = d[d["layer"] == L]
             row["n_clones_%s" % L] = len(sub)
             row["frac_epi_cells_%s" % L] = (sub["n_cells"].sum() / n_epi) if (n_epi and np.isfinite(n_epi)) else np.nan
+            row["frac_observation_items_%s" % L] = row["frac_epi_cells_%s" % L]
+        row["n_unclassified_clones"] = int((d["call_status"] != "Classified").sum())
+        row["n_observation_units"] = int(d["n_mc"].sum())
+        row["n_observation_cells"] = row["n_epi_cells"]
         dom = d.groupby("layer")["n_cells"].sum().sort_values(ascending=False)
         row["dominant_layer"] = dom.index[0] if len(dom) else ""
-        has_loss = bool(d["layer"].isin(LAYER_ORDER[:3]).any())
-        has_intact = bool(d["layer"].isin([LAYER_ORDER[4], LAYER_ORDER[5]]).any())
+        has_loss = bool(d["dna_9p21_loss"].any())
+        has_intact = bool((d["layer"] == pc.NO_LOSS_LAYER).any())
         row["has_9p21_loss"] = has_loss
         row["has_intact_malignant"] = has_intact
         row["has_both_loss_and_intact"] = has_loss and has_intact
         nlm = int(epi.loc[epi["roi_id"] == roi, "mc_dna_loss"].sum())
-        nim = int((epi["roi_id"] == roi).sum()) - nlm
+        nim = int(epi.loc[epi["roi_id"] == roi, "cnv_no_loss_detected"].sum())
         row["n_loss_metacells"] = nlm
         row["n_intact_metacells"] = nim
+        row["n_unresolved_metacells"] = int((epi["roi_id"] == roi).sum()) - nlm - nim
         row["has_both_loss_and_intact_metacells"] = bool(nlm >= 10 and nim >= 10)
         roi_rows.append(row)
     roi_sum = pd.DataFrame(roi_rows)
@@ -549,8 +573,7 @@ def main():
                 z_9p21_vs_ref_median=(float(d["chr9p21_cnv_pre"].median()) - REF_MEAN) / REF_STD,
                 hmm_9p21_loss_frac_mean=float(d["hmm_9p21_loss_frac"].mean()),
                 n_metacells_dna_loss=int(d["mc_dna_loss"].sum()),
-                focal_9p21_loss=bool((float(d["chr9p21_cnv_pre"].median()) <= CTHR)
-                                     and (float(d["hmm_9p21_loss_frac"].mean()) >= HTHR))))
+                n_focal_like_units=int((d["dna_9p21_loss"] & (d["cnv_scope"] == "focal_like")).sum())))
         pd.DataFrame(sub_rows).to_csv(os.path.join(cla, "infercnv_subcluster_9p21_summary.csv"), index=False)
 
     # ------------------------------------------------------------------ PILLAR 1: sensitivity
@@ -558,51 +581,49 @@ def main():
     cnv_grid = get("sensitivity.cnv_grid", [0.88, 0.90, 0.92, 0.93, 0.95])
     mt_grid = get("sensitivity.mtap_grid", [0.25, 0.35, 0.45])
     hm_grid = get("sensitivity.hmm_grid", [0.20, 0.30, 0.50])
-    mt_ratio_core = clones["%s_ratio_vs_core_ref" % G_MTAP]
-    mt_ratio_med = clones["%s_ratio_vs_epi_med" % G_MTAP]
-
     def classify_grid(cthr, mthr, hthr):
-        d_ = ((clones["chr9p21_cnv_pre_median"] <= cthr) & (clones["z_9p21_vs_ref"] <= ZTHR)
-              & ((clones["hmm_9p21_loss_frac"] >= hthr) | (clones["delta_9p21_minus_9q"] <= DTHR))).values
-        m_ = ((mt_ratio_core <= mthr) & (mt_ratio_med <= mthr)).values
-        cdel = d_ & m_ & cdk_low
-        c2 = d_ & (~cdel) & c2_abs & (clones["hmm_9p21_loss_frac"].fillna(0).values >= C2HMM) & (diff < DIFF_C)
-        return d_, cdel, c2
+        grid_cfg = common._deep_merge(cfg, {"classification": {
+            "cnv_thr": float(cthr), "mtap_ratio_thr": float(mthr), "hmm_thr": float(hthr)}})
+        assessed = pc.add_cnv_evidence(clones, cnv_ref, grid_cfg)
+        assessed = pc.assign_layers(assessed, grid_cfg, G_MTAP, G_CDK)
+        return assessed
 
-    grid_rows, codel_hits, totloss_hits, dna_hits = [], {}, {}, {}
+    grid_rows, codel_hits, dna_hits, same_label_hits = [], {}, {}, {}
     n_combos = 0
     for cthr in cnv_grid:
         for mthr in mt_grid:
             for hthr in hm_grid:
                 n_combos += 1
-                d_, cdel, c2 = classify_grid(cthr, mthr, hthr)
+                assessed = classify_grid(cthr, mthr, hthr)
+                d_ = assessed["dna_9p21_loss"].values
+                cdel = (assessed["layer"] == "9p21_MTAP_CoDel").values
                 for cid in clones.loc[cdel, "clone_id"]:
                     codel_hits[cid] = codel_hits.get(cid, 0) + 1
-                for cid in clones.loc[cdel | c2, "clone_id"]:
-                    totloss_hits[cid] = totloss_hits.get(cid, 0) + 1
+                for cid in clones.loc[assessed["layer"].values == clones["layer"].values, "clone_id"]:
+                    same_label_hits[cid] = same_label_hits.get(cid, 0) + 1
                 for cid in clones.loc[d_, "clone_id"]:
                     dna_hits[cid] = dna_hits.get(cid, 0) + 1
-                grid_rows.append(dict(cnv_thr=cthr, mtap_thr=mthr, hmm_thr=hthr,
-                                      n_dna_loss=int(d_.sum()), n_strict_codel=int(cdel.sum()),
-                                      n_cdkn2a_loss=int(c2.sum()),
-                                      n_total_codel_plus_cdkn2a=int((cdel | c2).sum()),
-                                      codel_clones=";".join(clones.loc[cdel, "clone_id"]),
-                                      total_loss_clones=";".join(clones.loc[cdel | c2, "clone_id"])))
+                record = dict(cnv_thr=cthr, mtap_thr=mthr, hmm_thr=hthr,
+                              n_dna_loss=int(d_.sum()), n_codel=int(cdel.sum()),
+                              n_unclassified=int((assessed["call_status"] != "Classified").sum()),
+                              codel_clones=";".join(clones.loc[cdel, "clone_id"]))
+                record.update({"n_" + label: int((assessed["layer"] == label).sum()) for label in pc.LAYER_ORDER})
+                grid_rows.append(record)
     grid = pd.DataFrame(grid_rows)
     grid.to_csv(os.path.join(val, "sensitivity_grid_results.csv"), index=False)
     stab = clones[["roi_id", "clone_id", "layer", "dna_9p21_loss", "chr9p21_cnv_pre", "z_9p21_vs_ref",
                    "hmm_9p21_loss_frac"]].copy()
     stab["n_combos_codel"] = stab["clone_id"].map(lambda c: codel_hits.get(c, 0))
     stab["frac_combos_codel"] = stab["n_combos_codel"] / max(1, n_combos)
-    stab["n_combos_total_loss"] = stab["clone_id"].map(lambda c: totloss_hits.get(c, 0))
-    stab["frac_combos_total_loss"] = stab["n_combos_total_loss"] / max(1, n_combos)
+    stab["n_combos_same_label"] = stab["clone_id"].map(lambda c: same_label_hits.get(c, 0))
+    stab["frac_combos_same_label"] = stab["n_combos_same_label"] / max(1, n_combos)
     stab["n_combos_any_dna"] = stab["clone_id"].map(lambda c: dna_hits.get(c, 0))
     stab["frac_combos_any_dna"] = stab["n_combos_any_dna"] / max(1, n_combos)
     stab.to_csv(os.path.join(val, "sensitivity_clone_stability.csv"), index=False)
 
     # ------------------------------------------------------------------ PILLAR 2: regression + delta
     log("[%s] PILLAR 2 OLS/delta validation ...", "pillar2")
-    INTACT = LAYER_ORDER[-1]
+    INTACT = pc.NO_LOSS_LAYER
     p2_rows = []
     intact_clones = clones[clones["layer"] == INTACT]
     resid_metrics = ["%s_ols_resid_z" % g for g in core_genes] + ["delta_9p21_minus_9q"]
@@ -657,8 +678,8 @@ def main():
             agg = M[cols].T.groupby(grp).mean()
             for g in agg.columns:
                 gene_clone[g] = agg[g]
-        LOSS_LAYERS = LAYER_ORDER[:3]
-        COMPOSITE = {"All_Strict_9p21_Loss": LAYER_ORDER[:2], "All_DNA_9p21_Loss": LOSS_LAYERS}
+        LOSS_LAYERS = pc.LOSS_LAYERS
+        COMPOSITE = {"All_DNA_9p21_Loss": LOSS_LAYERS}
         groups = {L: [L] for L in LOSS_LAYERS}
         groups.update(COMPOSITE)
         from statsmodels.stats.multitest import multipletests
@@ -698,21 +719,24 @@ def main():
     cells_path = os.path.join(inputs_dir, "cell_to_metacell.csv.gz")
     cells = None
     epi_mask = None
-    if os.path.exists(cells_path) and not args.no_tme and common.as_bool(get("tme.enabled", True), True):
+    radii, neighborhood_mode = pc.neighborhood_settings(context, cfg)
+    common.write_json(os.path.join(val, "neighborhood_manifest.json"), dict(
+        **context, mode=neighborhood_mode, ring_radii_um=radii,
+        enabled=bool(radii and not args.no_tme and common.as_bool(get("tme.enabled", True), True))))
+    if radii and os.path.exists(cells_path) and not args.no_tme and common.as_bool(get("tme.enabled", True), True):
         log("[%s] PILLAR 3b single-cell TME rings ...", "pillar3b")
         try:
             cells = pd.read_csv(cells_path)
             cells = cells[cells["roi_id"].notna()].copy()
             cells["clone_id"] = cells["metacell_id"].map(clone_of_mc)
             cells["layer"] = cells["clone_id"].map(clone_layer)
-            cells["is_epi"] = cells["major_celltype"].isin(set(get("celltype.observation_types", ["Epithelial cells"])))
-            radii = sorted(get("tme.ring_radii", [30, 80, 150]))
+            cells["is_epi"] = cells["is_observation"].map(common.as_bool)
             cells["nearest_epi_clone"] = ""
             cells["nearest_epi_layer"] = ""
             cells["dist_to_nearest_epi"] = np.nan
             cells["ring"] = ""
             for roi, d in cells.groupby("roi_id", sort=True):
-                epi_d = d[d["is_epi"]]
+                epi_d = d[d["is_epi"] & d["clone_id"].notna()]
                 if len(epi_d) == 0:
                     continue
                 tree = cKDTree(epi_d[["x", "y"]].values)
@@ -751,6 +775,9 @@ def main():
                 "M2_TAM": sub.str.contains("M2", case=False, na=False),
                 "Fibroblasts": maj == "Fibroblasts", "Endothelial": maj == "Endothelial cells",
             }
+            if get("tme.group_definitions", {}):
+                GROUPS = {name: maj.isin(labels) | sub.isin(labels)
+                          for name, labels in get("tme.group_definitions").items()}
             for gname, gmask in GROUPS.items():
                 ne[gname] = gmask.loc[ne.index].astype(int)
             group_cols = list(GROUPS.keys())
@@ -763,7 +790,9 @@ def main():
                     roi = clone.rsplit("_c", 1)[0]
                     ntot = int(tot.loc[(clone, ring)]); nep = clone_nepi.get(clone, 0)
                     row = dict(roi_id=roi, clone_id=clone, layer=clone_layer.get(clone, ""), ring=ring,
-                               n_noniepi=ntot, n_epi_cells_clone=int(nep))
+                               neighborhood_mode=neighborhood_mode, distance_unit="um",
+                               spatial_unit=context["spatial_unit"], platform=context["platform"],
+                               n_background_units=ntot, n_observation_units_clone=int(nep))
                     for gname in group_cols:
                         cc = int(r[gname]); row["n_%s" % gname] = cc
                         row["frac_%s" % gname] = cc / ntot if ntot else np.nan
@@ -803,6 +832,12 @@ def main():
         except Exception as e:
             log("  TME analysis skipped: %s", e)
 
+    # Intrinsic expression scoring does not depend on running physical rings.
+    if cells is None and os.path.exists(cells_path):
+        cells = pd.read_csv(cells_path)
+        cells["clone_id"] = cells["metacell_id"].map(clone_of_mc)
+        epi_mask = cells["is_observation"].map(common.as_bool).values
+
     # ------------------------------------------------------------------ PILLAR 3c: intrinsic
     intrinsic_scores = None
     if args.h5ad and os.path.exists(args.h5ad):
@@ -830,7 +865,7 @@ def main():
     # ------------------------------------------------------------------ PILLAR 3d: heterogeneity
     log("[%s] PILLAR 3d within-ROI heterogeneity ...", "pillar3d")
     het_rows = []
-    LOSS_LAYERS = LAYER_ORDER[:3]
+    LOSS_LAYERS = pc.LOSS_LAYERS
     het_cores = roi_sum.loc[roi_sum["has_both_loss_and_intact"], "roi_id"].tolist() if len(roi_sum) else []
     clone_metrics = ["%s_ols_resid_z" % G_MTAP, "%s_cp10k" % G_MTAP,
                      "chr9p21_cnv_pre", "delta_9p21_minus_9q", "hmm_9p21_loss_frac"]
@@ -855,11 +890,12 @@ def main():
                               "delta_9p21_minus_9q", "hmm_9p21_loss_frac"] if c in epi.columns]
     for roi, d in epi.groupby("roi_id", sort=True):
         xm = d["mc_dna_loss"].values
-        nl, ni = int(xm.sum()), int((~xm).sum())
+        im = d["cnv_no_loss_detected"].values
+        nl, ni = int(xm.sum()), int(im.sum())
         if nl < 5 or ni < 5:
             continue
         for m in mc_metrics:
-            x = d.loc[xm, m].values; y = d.loc[~xm, m].values
+            x = d.loc[xm, m].values; y = d.loc[im, m].values
             x = x[np.isfinite(x)]; y = y[np.isfinite(y)]
             p = mannwhitneyu(x, y, alternative="two-sided")[1] if (len(x) >= 2 and len(y) >= 2) else np.nan
             het_rows.append(dict(level="metacell", roi_id=roi, loss_id="dna_loss_mc", intact_id="dna_intact_mc",

@@ -23,11 +23,21 @@ metadata_genes:
   - MTAP
   - CDKN2A
   - CDKN2B
-  - EPCAM
-  - CLDN18
   - MKI67
-  - ERBB2
-  - MUC5AC
+
+# REQUIRED: select inference regions and your supplied reference by obs labels.
+# Each mapping is column -> accepted labels. Multiple columns are combined with
+# AND; labels within one list are combined with OR. Overlap is an error.
+# Example:
+# selection:
+#   observation:
+#     celltype: [Epithelial cells]
+#     region: [Tumor_ROI_1, Tumor_ROI_2]
+#   reference:
+#     cnv_role: [Reference]
+selection:
+  observation: {}
+  reference: {}
 
 # ----------------------------------------------------------------------------- obs
 # Column names inside adata.obs. Set to null to use the fallbacks described.
@@ -40,57 +50,56 @@ obs:
   total_counts_col: null  # optional precomputed per-cell total counts
   x_col: null             # optional obs X coordinate (else obsm)
   y_col: null             # optional obs Y coordinate (else obsm)
+  normal_col: null        # externally annotated normal status; boolean/0/1
+  tumor_fraction_col: null       # tumor CELL fraction, for CNV proxy sensitivity
+  tumor_rna_fraction_col: null   # tumor RNA fraction; never substituted by cell fraction
 
 # Spatial layout.
 spatial:
   coords_key: spatial     # obsm key holding (x, y)
   spatial_unit: metacell  # metacell | spot  (may be overridden per sample)
+  coordinate_unit: unknown  # um | pixel | unknown; unknown disables physical rings
+  microns_per_unit: null    # required when coordinate_unit = pixel
+  spot_spacing_um: null    # classic Visium defaults to 100; set for other spot layouts
 
 # ----------------------------------------------------------------------------- cell types
 celltype:
   # Raw -> major labels. Applied after the identity mapping (raw label kept if absent).
   type_map: {}
-  # Major types treated as CNV observations (tumour epithelium).
-  observation_types:
-    - "Epithelial cells"
-  # Major type -> diploid reference group name. Types not listed are discarded.
-  ref_group_map:
-    "T cells": "Ref_T_cells"
-    "B cells": "Ref_B_cells"
-    "Myeloid cells": "Ref_Myeloid"
-    "Endothelial cells": "Ref_Endothelial"
-    "Fibroblasts": "Ref_Fibroblasts"
-    "Pericytes": "Ref_Pericytes"
-    "SMC": "Ref_Pericytes"
+  # Optional normal annotations within the selected observations, for audit and
+  # matched expression baselines. These labels do not select inference/ref roles.
+  normal_types: []
+  # Optional group names for references already selected by selection.reference.
+  # These mappings never add cells to the reference set.
+  ref_group_map: {}
   # Canonical ordering of reference groups (also used for downsample strata).
-  ref_order:
-    - "Ref_T_cells"
-    - "Ref_B_cells"
-    - "Ref_Myeloid"
-    - "Ref_Endothelial"
-    - "Ref_Fibroblasts"
-    - "Ref_Pericytes"
+  ref_order: []
   # Observation group name template; {roi} is substituted.
-  observation_group_template: "Epi_{roi}"
+  observation_group_template: "Observation_{roi}"
   # Optional subtype -> {invasive|prolif|diff|basal} category. When empty, a
   # case-insensitive substring rule is used (invasive / prolifer / differ / basal).
   subtype_category: {}
 
+# References are supplied by the user through obs labels; no automatic reference
+# discovery, no epithelial/non-epithelial inference, and no reference-free pass.
+reference:
+  lineage_matched: false      # true only for benign cells of the matched tumor lineage
+
 # ----------------------------------------------------------------------------- reference QC
 decontam:
-  # Epithelial contamination markers; reference cells with count > max_counts drop.
-  # Set to an empty list to disable the filter.
-  markers: ["EPCAM", "CLDN18"]
+  # Optional tumor-lineage contamination markers, validated for the tissue/panel.
+  # No universal epithelial marker screen is applied.
+  markers: []
   max_counts: 1
 
 # ----------------------------------------------------------------------------- metacells
 metacell:
-  epi_target: 35          # cells per observation metacell
+  observation_target: 35  # cells per observation metacell (legacy epi_target accepted)
   ref_target: 45          # cells per reference metacell
   min_mc_cells: 10        # drop metacells with fewer member cells
   min_mc_counts: 2000     # drop metacells below this total (autosomal) count
   min_tc: 100             # per-cell total-count filter before aggregation
-  min_epi_mc_per_roi: 5   # drop an ROI from observations if fewer valid metacells
+  min_observation_units_per_roi: 5
   ref_max_per_type: 400   # if a ref group exceeds this, stratified downsample ...
   ref_downsample_to: 350  # ... to this many metacells
 
@@ -125,21 +134,43 @@ classification:
   cnv_thr: 0.93                 # chr9p21 CNV at/below this is a loss call
   z_ref_thr: -1.5               # z-score vs diploid references must be <= this
   hmm_thr: 0.30                 # HMM 9p21 loss fraction required
-  delta_9p_9q_thr: -0.05        # 9p21 minus 9q CNV (focal evidence)
-  mtap_ratio_thr: 0.35          # MTAP CP10K relative to reference
-  cdk_ratio_thr: 0.35           # CDKN2A/CDKN2B CP10K relative to epithelial median
-  cdkn2a_cp10k_thr: 0.15        # absolute CDKN2A CP10K ceiling (CDKN2A-only layer)
-  cdkn2a_hmm_thr: 0.50          # stronger HMM loss fraction for CDKN2A-only layer
-  diff_epi_normal_thr: 0.45     # differentiated fraction marking normal epithelium
-  diff_epi_silent_thr: 0.50     # max differentiated fraction for focal-silent layer
-  diff_epi_cdkn2a_thr: 0.30     # max differentiated fraction for CDKN2A-only layer
+  arm_cnv_thr: 0.93             # broad-arm corroboration, with observed reference z gate
+  focal_delta_thr: -0.05        # target minus same-arm genes EXCLUDING target interval
+  mtap_ratio_thr: 0.35          # relative to auditable, independent expression baseline
+  cdk_ratio_thr: 0.35
+  # CDKN2A/B ratios are auxiliary outputs, never main-class gates.
+  normal_fraction_thr: 0.80    # explicit external annotations, never differentiation score
   layer_order:
-    - "Strict_9p21_MTAP_CoDel"
-    - "Strict_9p21_CDKN2A_Loss_MTAP_Retained"
-    - "Chr9p_Hemizygous_Loss"
-    - "Focal_MTAP_Silent_NoCNV"
-    - "Diploid_Normal_Epi"
-    - "9p21_Intact_Malignant"
+    - "9p21_MTAP_CoDel"
+    - "9p21_Loss_MTAP_Intact"
+    - "MTAP_Low_NoCNV"
+    - "9p21_MTAP_Intact"
+
+cnv:
+  min_reference_units: 5
+  reference_sd_floor: 0.005
+  min_target_genes: 3
+  min_flank_genes: 3
+
+expression:
+  min_baseline_units: 3
+  min_baseline_counts: 10
+  # Unmatched lineage expression can differ biologically; flagged in every call.
+  allow_reference_fallback: true
+  use_cnv_neutral_observations: false  # optional fallback; never the clone itself
+
+purity:
+  # For mixed spots, opt in only after validating the model for your data.
+  # linear_proxy scales the inferCNV effect; it is NOT absolute DNA copy number.
+  cnv_mode: none             # none | linear_proxy
+  rna_mode: none             # none | linear_mixture (requires tumor RNA fraction)
+  min_fraction: 0.20         # below this, evidence is unresolved
+  unmixed_fraction: 0.90
+
+regression:
+  # Optional panel/tissue-specific markers; no EPCAM/CLDN18 regression by default.
+  purity_markers: []
+  differentiation_col: null  # optional externally calibrated numeric obs covariate
 
 # ----------------------------------------------------------------------------- clone clustering
 clustering:
@@ -160,9 +191,12 @@ sensitivity:
 # ----------------------------------------------------------------------------- TME spatial rings
 tme:
   enabled: true
-  ring_radii: [30, 80, 150]     # micrometre bands around nearest epithelial clone
+  ring_radii: null             # optional explicit override, in verified micrometres
+  ring_radii_by_platform:
+    xenium: [30, 80, 150]
+    visium: [125, 225, 350]     # spot CENTER distances; no single-cell interpretation
   min_cells_per_group: 3
-  group_definitions: {}         # optional override of default TME cell groups
+  group_definitions: {}         # group name -> list of explicit major/subtype labels
 
 # ----------------------------------------------------------------------------- plotting
 plot:
@@ -170,4 +204,4 @@ plot:
   vmax: 1.15
   max_plot_cells_heatmap: 2000
   dpi: 300
-  scatter_y_metric: "MTAP_ratio_vs_core_ref"   # fallback chain handled in code
+  scatter_y_metric: "MTAP_ratio_call"

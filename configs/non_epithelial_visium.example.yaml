@@ -1,0 +1,24 @@
+# Example for independently annotated glioma-like tumor spots; replace labels
+# for melanoma, mesothelioma or sarcoma. Never use malignant stromal cells as refs.
+selection:
+  observation:
+    celltype: [Malignant glial]
+    region: [Tumor_ROI]
+  reference:
+    cnv_role: [Reference]
+obs:
+  celltype_col: celltype
+  tumor_fraction_col: tumor_cell_fraction
+  tumor_rna_fraction_col: tumor_rna_fraction
+reference:
+  lineage_matched: false
+spatial:
+  coordinate_unit: pixel
+  microns_per_unit: null  # REQUIRED: obtain from the sample's spatial calibration
+  spot_spacing_um: 100
+purity:
+  # Explicit opt-in sensitivity models; validate on paired data before interpreting.
+  cnv_mode: linear_proxy
+  rna_mode: linear_mixture
+decontam:
+  markers: []

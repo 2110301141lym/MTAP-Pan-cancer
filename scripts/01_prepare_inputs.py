@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import warnings
 from pathlib import Path
@@ -38,6 +39,7 @@ warnings.filterwarnings("ignore")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import pan_cancer as pc  # noqa: E402
 
 
 # =========================================================================== helpers
@@ -187,6 +189,7 @@ def main():
 
     spatial_unit = args.spatial_unit or get("spatial.spatial_unit", "metacell")
     counts_layer = args.counts_layer or None
+    ref_group_map = {k: v for k, v in get("celltype.ref_group_map", {}).items() if v}
 
     log("=== Stage 1: prepare inputs for %s (platform=%s, unit=%s) ===",
         args.sample_id, args.platform, spatial_unit)
@@ -258,7 +261,8 @@ def main():
     # ---------------------------------------------------------------- molecules to export
     target_core = get("target.core_genes", []) or []
     decontam_markers = get("decontam.markers", []) or []
-    meta_genes = list(dict.fromkeys((get("metadata_genes", []) or []) + target_core + decontam_markers))
+    meta_genes = list(dict.fromkeys((get("metadata_genes", []) or []) + target_core + decontam_markers
+                                    + get("regression.purity_markers", [])))
     sym_to_var = {g: i for i, g in enumerate(var_names)}
     meta_present = [g for g in meta_genes if g in sym_to_var]
     meta_var_cols = np.array([sym_to_var[g] for g in meta_present], dtype=np.int64)
@@ -267,6 +271,7 @@ def main():
     # ---------------------------------------------------------------- obs fields
     obs = adata.obs
     obs_index = np.asarray([str(x) for x in adata.obs_names])
+    observation_mask, ref_selected, selection_audit = pc.select_obs_labels(obs, cfg)
 
     def obs_col(name):
         return np.asarray(obs[name].astype(str)) if name and name in obs.columns else None
@@ -284,6 +289,8 @@ def main():
     # cell types
     celltype_col = get("obs.celltype_col")
     subtype_col = get("obs.subtype_col")
+    if celltype_col and celltype_col not in obs and not args.celltype_csv:
+        raise ValueError("Configured cell-type column is missing: %s" % celltype_col)
     csv_spot_class = None
     if args.celltype_csv:
         table, csv_spot = load_celltype_table(args.celltype_csv)
@@ -314,15 +321,29 @@ def main():
         raw_sub = np.asarray(obs[subtype_col].astype(str)) if (subtype_col and subtype_col in obs.columns) else np.array([""] * n_obs, dtype=object)
         log("cell types from obs['%s']", celltype_col)
     else:
-        raise SystemExit("No cell types: pass --celltype-csv or set obs.celltype_col.")
+        # Role selection works without any cell-type annotation.
+        raw_type = np.select([observation_mask, ref_selected], ["Observation", "Reference"], default="Unspecified")
+        raw_sub = np.array([""] * n_obs, dtype=object)
+        log("No cell types supplied; using explicit obs selection roles as aggregation labels")
 
     type_map = get("celltype.type_map", {}) or {}
     major = np.array([type_map.get(t, t) for t in raw_type], dtype=object)
-    obs_types = set(get("celltype.observation_types", []) or [])
-    ref_group_map = get("celltype.ref_group_map", {}) or {}
+    is_normal = pc.normal_annotations(obs, major, cfg)
+    for label in dict.fromkeys(major[ref_selected]):
+        ref_group_map.setdefault(label, "Ref_" + re.sub(r"\W+", "_", str(label)))
+    default_fraction = 1.0 if spatial_unit != "spot" else np.nan
+    tumor_fraction = pc.read_fraction(obs, get("obs.tumor_fraction_col"), default_fraction)
+    tumor_rna_fraction = pc.read_fraction(obs, get("obs.tumor_rna_fraction_col"), default_fraction)
+    diff_col = get("regression.differentiation_col")
+    if diff_col and diff_col not in obs:
+        raise ValueError("Configured differentiation covariate is missing: %s" % diff_col)
+    differentiation = (pd.to_numeric(obs[diff_col], errors="raise").to_numpy(dtype=float)
+                       if diff_col else np.full(n_obs, np.nan))
 
     # ROI assignment
     roi_col = get("obs.roi_col")
+    if roi_col and roi_col not in obs and not args.fov_csv:
+        raise ValueError("Configured ROI column is missing: %s" % roi_col)
     if args.fov_csv:
         roi_names, polys = load_fov_polygons(args.fov_csv)
         roi_of = assign_roi_by_polygon(xy, roi_names, polys)
@@ -337,6 +358,12 @@ def main():
         roi_of = np.array([args.sample_id] * n_obs, dtype=object)
         roi_order = [args.sample_id]
         log("Single section treated as one ROI.")
+
+    # Polygon vertices and input coordinates share the original coordinate units.
+    # Convert only after ROI assignment, before exporting coordinates/distances.
+    xy, context = pc.spatial_context(xy, cfg, args.platform, spatial_unit)
+    context.update(sample_id=args.sample_id, counts_layer=counts_layer, schema_version=2,
+                   selection=get("selection"), reference_strategy="user_supplied_obs_labels")
 
     # ---------------------------------------------------------------- per-cell stats
     total_col = get("obs.total_counts_col")
@@ -364,20 +391,23 @@ def main():
     working = roi_valid & (tot >= min_tc) & np.array([m != "" for m in major])
     log("working cells (in ROI & total>=%d): %d / %d", min_tc, int(working.sum()), n_obs)
 
-    epi_target = float(get("metacell.epi_target", 35))
+    epi_target = float(get("metacell.epi_target", get("metacell.observation_target", 35)))
     ref_target = float(get("metacell.ref_target", 45))
     min_mc_cells = int(get("metacell.min_mc_cells", 10))
     min_mc_counts = float(get("metacell.min_mc_counts", 2000))
-    min_epi_mc_per_roi = int(get("metacell.min_epi_mc_per_roi", 5))
+    min_epi_mc_per_roi = int(get("metacell.min_epi_mc_per_roi", get("metacell.min_observation_units_per_roi", 5)))
     ref_max_per_type = int(get("metacell.ref_max_per_type", 400))
     ref_downsample_to = int(get("metacell.ref_downsample_to", 350))
-    obs_template = get("celltype.observation_group_template", "Epi_{roi}")
+    obs_template = get("celltype.observation_group_template", "Tumor_{roi}")
     ref_order = get("celltype.ref_order", []) or []
     seed = int(get("seed", 1))
 
     # contamination filter for reference candidates
     decontam_max = int(get("decontam.max_counts", 1))
     marker_cols = [meta_present.index(m) for m in decontam_markers if m in meta_present]
+    missing_markers = set(decontam_markers) - set(meta_present)
+    if missing_markers:
+        raise ValueError("Configured contamination markers absent from panel: %s" % sorted(missing_markers))
     ref_ok = np.ones(n_obs, dtype=bool)
     if marker_cols:
         for mc in marker_cols:
@@ -400,18 +430,21 @@ def main():
         return km.fit_predict(pts)
 
     if spatial_unit == "metacell":
-        obs_idx_all = np.where(working & np.array([m in obs_types for m in major]))[0]
+        obs_idx_all = np.where(working & observation_mask)[0]
         for roi in roi_order:
             sel = obs_idx_all[roi_of[obs_idx_all] == roi]
             if len(sel) == 0:
                 continue
-            lab = spatial_cluster(sel, epi_target)
             valid = []
-            for k in np.unique(lab):
-                mem = sel[lab == k]
-                if len(mem) < min_mc_cells or tot[mem].sum() < min_mc_counts:
-                    continue
-                valid.append(mem)
+            # Do not aggregate different candidate lineages or known normals.
+            strata = dict.fromkeys((major[i], bool(is_normal[i])) for i in sel)
+            for mtype, normal in strata:
+                subset = sel[(major[sel] == mtype) & (is_normal[sel] == normal)]
+                lab = spatial_cluster(subset, epi_target)
+                for k in np.unique(lab):
+                    mem = subset[lab == k]
+                    if len(mem) >= min_mc_cells and tot[mem].sum() >= min_mc_counts:
+                        valid.append(mem)
             if len(valid) < min_epi_mc_per_roi:
                 log("  ROI %s excluded from observations (%d valid metacells < %d)",
                     roi, len(valid), min_epi_mc_per_roi)
@@ -421,7 +454,7 @@ def main():
                 units.append(dict(members=mem.astype(np.int64), group=grp, is_ref=False,
                                   roi=roi, major=observation_major(major, mem)))
 
-        ref_idx_all = np.where(working & np.array([m in ref_group_map for m in major]) & ref_ok)[0]
+        ref_idx_all = np.where(working & ref_selected & ref_ok)[0]
         ref_tmp = []
         for roi in roi_order:
             sel_roi = ref_idx_all[roi_of[ref_idx_all] == roi]
@@ -439,7 +472,7 @@ def main():
                                         roi=roi, major=mtype, depth=float(tot[mem].sum())))
         units.extend(downsample_refs(ref_tmp, ref_order, ref_max_per_type, ref_downsample_to, log))
     else:  # spot mode: one unit per working cell
-        obs_idx_all = np.where(working & np.array([m in obs_types for m in major]))[0]
+        obs_idx_all = np.where(working & observation_mask)[0]
         roi_obs_counts = pd.Series([roi_of[i] for i in obs_idx_all]).value_counts()
         valid_rois = {r for r, c in roi_obs_counts.items() if c >= min_epi_mc_per_roi}
         for roi in roi_order:
@@ -449,13 +482,13 @@ def main():
                     roi, n_obs_roi, min_epi_mc_per_roi)
         for i in np.where(working)[0]:
             mt = major[i]
-            if mt in obs_types:
+            if observation_mask[i]:
                 if roi_of[i] not in valid_rois:
                     continue
                 units.append(dict(members=np.array([i], dtype=np.int64),
                                   group=obs_template.format(roi=roi_of[i]),
                                   is_ref=False, roi=roi_of[i], major=mt))
-            elif mt in ref_group_map and ref_ok[i]:
+            elif ref_selected[i] and ref_ok[i]:
                 units.append(dict(members=np.array([i], dtype=np.int64),
                                   group=ref_group_map[mt], is_ref=True, roi=roi_of[i],
                                   major=mt, depth=float(tot[i])))
@@ -470,6 +503,8 @@ def main():
     # ---------------------------------------------------------------- order & ids
     obs_units = [u for u in units if not u["is_ref"]]
     ref_units = [u for u in units if u["is_ref"]]
+    if not obs_units or not ref_units:
+        raise ValueError("Both explicit observation and diploid reference units are required after QC")
     ref_units.sort(key=lambda u: (ref_order.index(u["group"]) if u["group"] in ref_order else 999,
                                   roi_order.index(u["roi"]) if u["roi"] in roi_order else 999))
     ordered = obs_units + ref_units
@@ -541,6 +576,12 @@ def main():
             frac_basal=float((cat[mem] == "basal").mean()),
             frac_singlet=(float((spot_class[mem] == "singlet").mean())
                           if spot_class is not None else np.nan),
+            platform=args.platform, spatial_unit=spatial_unit,
+            normal_fraction=float(is_normal[mem].mean()),
+            tumor_fraction=(float(tumor_fraction[mem].mean()) if np.isfinite(tumor_fraction[mem]).all() else np.nan),
+            tumor_rna_fraction=(float(np.average(tumor_rna_fraction[mem], weights=percell_total_calc[mem]))
+                                if np.isfinite(tumor_rna_fraction[mem]).all() and percell_total_calc[mem].sum() > 0 else np.nan),
+            differentiation_score=(float(differentiation[mem].mean()) if np.isfinite(differentiation[mem]).all() else np.nan),
         )
         for j, g in enumerate(meta_present):
             c = float(percell_meta[mem, j].sum())
@@ -568,6 +609,11 @@ def main():
     with open(os.path.join(out_dir, "ref_groups.txt"), "w") as fh:
         fh.write("\n".join(present_ref) + ("\n" if present_ref else ""))
     meta_df.to_csv(os.path.join(out_dir, "metacell_metadata.csv"), index=False)
+    common.write_json(os.path.join(out_dir, "preparation_manifest.json"), context)
+    selection_audit.update(n_observation_units=len(obs_units), n_reference_units=len(ref_units),
+                           n_observation_cells_retained=sum(len(u["members"]) for u in obs_units),
+                           n_reference_cells_retained=sum(len(u["members"]) for u in ref_units))
+    common.write_json(os.path.join(out_dir, "selection_audit.json"), selection_audit)
 
     # counts.mtx (integer MatrixMarket)
     S = sp.csr_matrix(M.astype(np.int32))
@@ -603,6 +649,11 @@ def main():
         "transcript_counts": tot[in_roi],
         "n_genes_by_counts": ngenes[in_roi],
         "metacell_id": mc_name[in_roi],
+        "is_observation": observation_mask[in_roi],
+        "is_reference_selected": ref_selected[in_roi],
+        "is_annotated_normal": is_normal[in_roi],
+        "tumor_fraction": tumor_fraction[in_roi],
+        "tumor_rna_fraction": tumor_rna_fraction[in_roi],
     })
     for j, g in enumerate(meta_present):
         cell_df["%s_counts" % g] = percell_meta[in_roi, j]
@@ -618,8 +669,8 @@ def main():
         row = dict(
             roi_id=roi,
             total_cells=int((in_roi_mask & working).sum()),
-            obs_cells=int((in_roi_mask & working & np.array([m in obs_types for m in major])).sum()),
-            ref_cells=int((in_roi_mask & working & np.array([m in ref_group_map for m in major])).sum()),
+            obs_cells=int((in_roi_mask & working & observation_mask).sum()),
+            ref_cells=int((in_roi_mask & working & ref_selected).sum()),
             n_obs_metacells=int(len(obs_m)), n_ref_metacells=int(len(ref_m)),
             obs_med_genes_per_mc=float(obs_m["n_genes_detected"].median()) if len(obs_m) else np.nan,
             obs_MTAP_cp10k=_safe_mean(obs_m.get("MTAP_cp10k")),

@@ -303,6 +303,9 @@ def main():
     cfg["obs"] = {"celltype_col": "celltype", "subtype_col": "subtype", "roi_col": "roi",
                   "spot_class_col": "spot_class", "cell_id_col": None,
                   "total_counts_col": None, "x_col": None, "y_col": None}
+    cfg["selection"] = {"observation": {"celltype": ["Epithelial cells"], "roi": ["roi1", "roi2"]},
+                        "reference": {"true_clone": ["ref"]}}
+    cfg["spatial"]["coordinate_unit"] = "um"
     cfg["metacell"]["min_tc"] = 50
     cfg["clustering"].update({"min_cells_per_core": 6, "min_cluster_size": 2,
                               "K_candidates": [2, 3], "silhouette_min": 0.05})
@@ -365,10 +368,10 @@ def main():
         calls_p = sdir / "clonal_analysis" / "all_clones_9p21_loss_calls.csv"
         if calls_p.exists():
             calls = pd.read_csv(calls_p)
-            loss_layers = {"Strict_9p21_MTAP_CoDel", "Strict_9p21_CDKN2A_Loss_MTAP_Retained", "Chr9p_Hemizygous_Loss"}
+            loss_layers = {"9p21_MTAP_CoDel", "9p21_Loss_MTAP_Intact"}
             if not (set(calls["layer"]) & loss_layers):
                 problems.append("%s: no 9p21-loss layer called" % sid)
-            if "9p21_Intact_Malignant" not in set(calls["layer"]):
+            if "9p21_MTAP_Intact" not in set(calls["layer"]):
                 problems.append("%s: no intact malignant layer" % sid)
 
     for f in ["cohort_all_clones_9p21_loss_calls.csv", "cohort_roi_level_9p21_summary.csv",

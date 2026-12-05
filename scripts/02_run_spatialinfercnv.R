@@ -69,6 +69,13 @@ target_end    <- as.numeric(cv("target-end", 22500000))
 core_genes    <- trimws(strsplit(cv("core-genes", "MTAP,CDKN2A,CDKN2B"), ",")[[1]])
 seed          <- as.integer(cv("seed", 20260101))
 resume        <- as_flag(cv("resume", "true"), TRUE)
+analysis_mode <- cv("analysis-mode", "subclusters")
+partition_method <- cv("partition-method", "leiden")
+leiden_resolution <- cv("leiden-resolution", "auto")
+if (leiden_resolution != "auto") leiden_resolution <- as.numeric(leiden_resolution)
+hmm_type <- cv("hmm-type", "i6")
+bayes_max_p_normal <- as.numeric(cv("bayes-max-p-normal", 0))
+if (hmm_type != "i6") stop("Stage-3 loss fractions require HMM i6 states")
 
 if (is.null(input_dir) || is.null(out_dir) || is.null(tmp_dir)) {
   stop("Required: --input-dir --out-dir --tmp-dir")
@@ -148,13 +155,13 @@ icn_final <- infercnv::run(
   cluster_by_groups = TRUE,
   denoise           = TRUE,
   sd_amplifier      = sd_amplifier,
-  analysis_mode     = "subclusters",
-  tumor_subcluster_partition_method = "leiden",
-  leiden_resolution = "auto",
+  analysis_mode     = analysis_mode,
+  tumor_subcluster_partition_method = partition_method,
+  leiden_resolution = leiden_resolution,
   HMM               = TRUE,
-  HMM_type          = "i6",
+  HMM_type          = hmm_type,
   HMM_report_by     = "subcluster",
-  BayesMaxPNormal   = 0,
+  BayesMaxPNormal   = bayes_max_p_normal,
   window_length     = window_length,
   num_threads       = threads,
   plot_steps        = FALSE,
@@ -212,8 +219,8 @@ if (!is.na(hmm_file)) {
   say("HMM object: %s ; states: %s", basename(hmm_file),
       paste(sort(unique(as.vector(M_hmm))), collapse = ","))
 } else {
-  say("WARNING: no HMM object found; using denoised matrix as HMM fallback.")
-  hmm_o <- den_o; M_hmm <- M_den
+  say("WARNING: no HMM object found; HMM evidence will be unavailable.")
+  M_hmm <- matrix(NA_real_, nrow(M_den), ncol(M_den), dimnames = dimnames(M_den))
 }
 
 common_genes <- Reduce(intersect, list(rownames(M_pre), rownames(M_den), rownames(M_hmm)))
@@ -246,6 +253,7 @@ p_lab <- paste0(target_chr, "p"); q_lab <- paste0(target_chr, "q")
 m_p    <- go$chr == target_chr & go$arm == p_lab
 m_q    <- go$chr == target_chr & go$arm == q_lab
 m_region <- go$chr == target_chr & go$start >= target_start & go$start <= target_end
+m_p_flank <- m_p & !m_region
 m_core <- common_genes %in% core_genes
 say("%s genes=%d ; %s genes=%d ; region genes=%d (%s) ; core genes present=%s",
     p_lab, sum(m_p), q_lab, sum(m_q), sum(m_region),
@@ -318,8 +326,8 @@ say("subtree rows: %d", nrow(subtrees))
 arm_matrix <- function(M) {
   mat <- vapply(arms, function(a) cmean(M[go$arm == a & !is.na(go$arm), , drop = FALSE]),
                 numeric(ncol(M)))
-  mat <- matrix(mat, nrow = length(arms), dimnames = list(arms, colnames(M)))
-  t(mat)
+  # vapply is units x arms; reshaping it as arms x units scrambles the values.
+  matrix(mat, nrow = ncol(M), ncol = length(arms), dimnames = list(colnames(M), arms))
 }
 A_pre <- arm_matrix(M_pre); A_den <- arm_matrix(M_den)
 fwrite(data.frame(metacell_id = rownames(A_pre), A_pre, check.names = FALSE),
@@ -370,6 +378,10 @@ summary_df <- data.frame(
   chr9p_cnv_pre         = cmean(M_pre[m_p, , drop = FALSE]),
   chr9q_cnv_pre         = cmean(M_pre[m_q, , drop = FALSE]),
   chr9p21_cnv_pre       = cmean(M_pre[m_region, , drop = FALSE]),
+  chr9p_flank_cnv_pre   = cmean(M_pre[m_p_flank, , drop = FALSE]),
+  n_target_genes       = sum(m_region),
+  n_flank_genes        = sum(m_p_flank),
+  pre_denoise_available = !is.na(pre_file),
   chr9p_cnv_den         = cmean(M_den[m_p, , drop = FALSE]),
   chr9q_cnv_den         = cmean(M_den[m_q, , drop = FALSE]),
   chr9p21_cnv_den       = cmean(M_den[m_region, , drop = FALSE]),

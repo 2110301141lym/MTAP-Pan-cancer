@@ -4,7 +4,7 @@
 
 Produces, for a single sample:
   * a dual-evidence scatter (chr9p21 CNV vs MTAP ratio / residual z) coloured by
-    the six-layer clone call;
+    the four-quadrant clone call;
   * a genome-wide denoised siCNV heatmap (only if infercnv.observations.txt and
     infercnv.references.txt are present), with chr9p21 landmarks annotated.
 
@@ -27,12 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
 LAYER_COLORS = {
-    "Strict_9p21_MTAP_CoDel": "#B80F2A",
-    "Strict_9p21_CDKN2A_Loss_MTAP_Retained": "#E64B35",
-    "Chr9p_Hemizygous_Loss": "#F0783E",
-    "Focal_MTAP_Silent_NoCNV": "#F4A942",
-    "Diploid_Normal_Epi": "#9AD98B",
-    "9p21_Intact_Malignant": "#F4E12C",
+    "9p21_MTAP_CoDel": "#B80F2A",
+    "9p21_Loss_MTAP_Intact": "#F0783E",
+    "MTAP_Low_NoCNV": "#F4A942",
+    "9p21_MTAP_Intact": "#4E9BCD",
+    "Unclassified": "#999999",
 }
 
 
@@ -57,7 +56,7 @@ def setup_mpl(tmp_dir, dpi):
 def scatter_sample(plt, clones, sample_id, out_png, cfg, get):
     if clones is None or len(clones) == 0 or "clone_id" not in clones.columns:
         return None
-    xcol = pick_col(clones, ["chr9p21_cnv_pre", "chr9p21_cnv_den", "chr9p_cnv_pre"])
+    xcol = pick_col(clones, ["chr9p21_cnv_call", "chr9p21_cnv_pre", "chr9p21_cnv_den", "chr9p_cnv_pre"])
     cfg_metric = get("plot.scatter_y_metric", "MTAP_ratio_vs_core_ref")
     ycol = pick_col(clones, [cfg_metric, "MTAP_ratio_vs_core_ref", "MTAP_ratio_vs_slide_ref",
                              "MTAP_ratio_vs_epi_med", "MTAP_ols_resid_z"])
@@ -65,6 +64,8 @@ def scatter_sample(plt, clones, sample_id, out_png, cfg, get):
         return None
     fig, ax = plt.subplots(figsize=(5.2, 4.4))
     layers = get("classification.layer_order", list(LAYER_COLORS.keys()))
+    if "Unclassified" in clones["layer"].values and "Unclassified" not in layers:
+        layers = list(layers) + ["Unclassified"]
     for L in layers:
         sub = clones[clones["layer"] == L]
         if len(sub) == 0:
@@ -78,7 +79,7 @@ def scatter_sample(plt, clones, sample_id, out_png, cfg, get):
     if "ratio" in ycol:
         mtap_thr = float(get("classification.mtap_ratio_thr", 0.35))
         ax.axhline(mtap_thr, color="grey", ls="--", lw=0.8)
-    ax.set_xlabel("%s CNV (pre-denoise)" % xcol.split("_cnv")[0])
+    ax.set_xlabel("chr9p21 CNV proxy (calling scale)" if xcol.endswith("_call") else xcol)
     ax.set_ylabel(ycol.replace("_", " "))
     ax.set_title("%s -- dual-evidence clone calls" % sample_id, fontsize=9, fontweight="bold")
     ax.legend(fontsize=6, frameon=False, loc="best")
@@ -222,6 +223,8 @@ def cohort_plot(plt, calls, out_png, cfg, get):
     if calls is None or len(calls) == 0:
         return None
     layers = get("classification.layer_order", list(LAYER_COLORS.keys()))
+    if "Unclassified" in calls["layer"].values and "Unclassified" not in layers:
+        layers = list(layers) + ["Unclassified"]
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
     # stacked layer counts per sample
     tab = calls.groupby(["sample_id", "layer"]).size().unstack(fill_value=0)
@@ -242,8 +245,8 @@ def cohort_plot(plt, calls, out_png, cfg, get):
             if len(y):
                 axes[1].scatter(np.full(len(y), layers.index(L)) + np.random.uniform(-0.08, 0.08, len(y)),
                                 y, s=16, color=LAYER_COLORS.get(L, "#888888"), alpha=0.8)
-    axes[1].axhline(float(get("classification.cnv_thr", 0.93)), color="grey", ls="--", lw=0.8)
-    axes[1].set_xticks(range(len(layers)), [L.replace("Strict_", "").replace("_", "\n") for L in layers], fontsize=6)
+    # Per-sample calibration may differ; a universal cohort threshold is misleading.
+    axes[1].set_xticks(range(len(layers)), [L.replace("_", "\n") for L in layers], fontsize=6)
     axes[1].set_ylabel("chr9p21 CNV (pre-denoise)")
     axes[1].set_title("chr9p21 CNV across layers", fontsize=9, fontweight="bold")
     fig.tight_layout()
